@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" width="960" height="500" role="img" aria-label="Offcord Normal Mode Terminal Preview">
+  <defs>
+    <clipPath id="win">
+      <rect width="960" height="500" rx="14" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#win)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <!-- Window Frame -->
+    <rect width="960" height="500" fill="#101218" />
+
+    <!-- Title Bar -->
+    <rect width="960" height="36" fill="#0B0D12" />
+    <line x1="0" y1="36" x2="960" y2="36" stroke="#23293A" stroke-width="1" />
+    <circle cx="22" cy="18" r="6" fill="#F87171" />
+    <circle cx="42" cy="18" r="6" fill="#FBBF24" />
+    <circle cx="62" cy="18" r="6" fill="#4ADE80" />
+    <text x="480" y="22" fill="#94A3B8" font-size="12" text-anchor="middle">offcord --username Farhan  •  #global (LAN E2EE)</text>
+
+    <!-- App Header Bar -->
+    <rect x="0" y="37" width="960" height="28" fill="#161922" />
+    <rect x="10" y="42" width="76" height="18" rx="3" fill="#6C84FF" />
+    <text x="48" y="55" fill="#101218" font-size="11.5" font-weight="700" text-anchor="middle">OFFCORD</text>
+    <text x="100" y="55" fill="#E2E8F0" font-size="12" font-weight="700">@Farhan</text>
+    <text x="172" y="55" fill="#4ADE80" font-size="12" font-weight="700">LAN CONNECTED (3)</text>
+    <text x="318" y="55" fill="#4ADE80" font-size="12">• TLS+E2EE</text>
+    <text x="944" y="55" fill="#828EA2" font-size="12" text-anchor="end">14:35:12</text>
+
+    <!-- Left Sidebar -->
+    <rect x="8" y="76" width="192" height="386" rx="6" fill="#161922" stroke="#2E3446" stroke-width="1" />
+    <rect x="18" y="68" width="78" height="16" fill="#101218" />
+    <text x="23" y="80" fill="#828EA2" font-size="10.5" font-weight="700">NAV (Tab)</text>
+
+    <g font-size="12">
+      <text x="22" y="106" fill="#64748B" font-size="10.5" font-weight="700">WORKSPACE</text>
+      <text x="28" y="126" fill="#CBD5E1">• status</text>
+
+      <text x="22" y="156" fill="#64748B" font-size="10.5" font-weight="700">CHANNELS</text>
+      <rect x="14" y="164" width="180" height="24" rx="4" fill="#1E2538" />
+      <text x="22" y="180" fill="#6C84FF" font-weight="700">&gt; # global</text>
+      <text x="28" y="203" fill="#E2E8F0"># lab</text>
+      <rect x="144" y="191" width="44" height="16" rx="3" fill="#272115" stroke="#FBBF24" stroke-opacity="0.5" />
+      <text x="166" y="202.5" fill="#FBBF24" font-size="9.5" text-anchor="middle">CODE</text>
+
+      <text x="22" y="236" fill="#64748B" font-size="10.5" font-weight="700">DIRECT MSGS</text>
+      <circle cx="28" cy="254" r="4" fill="#4ADE80" />
+      <text x="39" y="258" fill="#E2E8F0">@Alex</text>
+      <circle cx="176" cy="254" r="6" fill="#173022" />
+      <polyline points="173,254 175.3,256.5 179.3,251.5" fill="none" stroke="#4ADE80" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+
+      <circle cx="28" cy="278" r="4" fill="#4ADE80" />
+      <text x="39" y="282" fill="#E2E8F0">@Rahul</text>
+
+      <circle cx="28" cy="302" r="4" fill="#64748B" />
+      <text x="39" y="306" fill="#828EA2">@Sam</text>
+
+      <text x="22" y="340" fill="#64748B" font-size="10.5" font-weight="700">DISCOVERED</text>
+      <text x="26" y="360" fill="#38BDF8" font-size="11">+ dev-box (mDNS)</text>
+    </g>
+
+    <!-- Center Chat Panel -->
+    <rect x="208" y="76" width="538" height="328" rx="6" fill="#12151C" stroke="#2E3446" stroke-width="1" />
+    <rect x="218" y="68" width="286" height="16" fill="#101218" />
+    <text x="224" y="80" fill="#E2E8F0" font-size="11" font-weight="700">#global — LAN chat (auto-joined, E2EE)</text>
+
+    <!-- Messages -->
+    <g font-size="12">
+      <text x="224" y="116" fill="#64748B">14:31</text>
+      <text x="268" y="116" fill="#4A5568">[9f31ac]</text>
+      <text x="334" y="116" fill="#38BDF8" font-weight="700">Farhan:</text>
+      <text x="392" y="116" fill="#E2E8F0">No internet needed — straight into #global!</text>
+      <text x="708" y="116" fill="#4ADE80" font-size="10.5">ack</text>
+
+      <text x="224" y="148" fill="#64748B">14:32</text>
+      <text x="268" y="148" fill="#4A5568">[a412de]</text>
+      <text x="334" y="148" fill="#4ADE80" font-weight="700">Alex:</text>
+      <text x="378" y="148" fill="#E2E8F0">Wild. Didn't even have to run /approve.</text>
+      <rect x="666" y="135" width="38" height="17" rx="8" fill="#2A2414" stroke="#FBBF24" stroke-opacity="0.5" />
+      <text x="685" y="147" fill="#FBBF24" font-size="10" text-anchor="middle">+2</text>
+
+      <text x="224" y="180" fill="#64748B">14:33</text>
+      <text x="268" y="180" fill="#4A5568">[b78201]</text>
+      <text x="334" y="180" fill="#4ADE80" font-weight="700">Rahul:</text>
+      <text x="385" y="180" fill="#E2E8F0">Joining private room via /room night-owl</text>
+
+      <text x="224" y="212" fill="#64748B">14:34</text>
+      <text x="268" y="212" fill="#4A5568">[c190fa]</text>
+      <text x="334" y="212" fill="#38BDF8" font-weight="700">Farhan:</text>
+      <text x="392" y="212" fill="#E2E8F0">Sending project.zip over Offcord Drop too</text>
+      <text x="708" y="212" fill="#4ADE80" font-size="10.5">ack</text>
+
+      <text x="224" y="244" fill="#64748B">14:35</text>
+      <text x="268" y="244" fill="#4A5568">[d042ef]</text>
+      <text x="334" y="244" fill="#4ADE80" font-weight="700">Alex:</text>
+      <text x="378" y="244" fill="#E2E8F0">Got it! SHA-256 verified cleanly.</text>
+
+      <!-- Live typing indicator pill -->
+      <rect x="222" y="366" width="212" height="24" rx="4" fill="#162133" stroke="#38BDF8" stroke-opacity="0.35" />
+      <circle cx="235" cy="378" r="2.6" fill="#38BDF8" />
+      <circle cx="244" cy="378" r="2.6" fill="#38BDF8" opacity="0.7" />
+      <circle cx="253" cy="378" r="2.6" fill="#38BDF8" opacity="0.4" />
+      <text x="264" y="382" fill="#38BDF8" font-size="11.5">Alex is typing...</text>
+    </g>
+
+    <!-- Composer -->
+    <rect x="208" y="412" width="538" height="50" rx="6" fill="#161922" stroke="#6C84FF" stroke-width="1.5" />
+    <text x="224" y="442" fill="#6C84FF" font-size="13" font-weight="700">&gt;</text>
+    <text x="242" y="442" fill="#E2E8F0" font-size="12.5">Type a message or /room &lt;code&gt;</text>
+    <rect x="466" y="429" width="7" height="16" fill="#6C84FF" opacity="0.9" />
+
+    <!-- Right Panel: MEMBERS -->
+    <rect x="754" y="76" width="198" height="224" rx="6" fill="#161922" stroke="#2E3446" stroke-width="1" />
+    <rect x="764" y="68" width="66" height="16" fill="#101218" />
+    <text x="769" y="80" fill="#828EA2" font-size="10.5" font-weight="700">MEMBERS</text>
+    <g font-size="12">
+      <circle cx="772" cy="110" r="4" fill="#4ADE80" />
+      <text x="783" y="114" fill="#38BDF8" font-weight="700">Farhan (you)</text>
+
+      <circle cx="772" cy="136" r="4" fill="#4ADE80" />
+      <text x="783" y="140" fill="#E2E8F0">Alex</text>
+      <text x="938" y="140" fill="#64748B" font-size="10.5" text-anchor="end">2ms</text>
+
+      <circle cx="772" cy="162" r="4" fill="#4ADE80" />
+      <text x="783" y="166" fill="#E2E8F0">Rahul</text>
+      <text x="938" y="166" fill="#64748B" font-size="10.5" text-anchor="end">4ms</text>
+
+      <circle cx="772" cy="188" r="4" fill="#64748B" />
+      <text x="783" y="192" fill="#828EA2">Sam</text>
+    </g>
+
+    <!-- Right Panel: DROPS -->
+    <rect x="754" y="312" width="198" height="150" rx="6" fill="#161922" stroke="#2E3446" stroke-width="1" />
+    <rect x="764" y="304" width="52" height="16" fill="#101218" />
+    <text x="769" y="316" fill="#828EA2" font-size="10.5" font-weight="700">DROPS</text>
+    <g font-size="11.5">
+      <text x="768" y="346" fill="#38BDF8">UP [c901ab]</text>
+      <text x="852" y="346" fill="#E2E8F0">project.zip</text>
+      <rect x="768" y="358" width="170" height="8" rx="4" fill="#23293A" />
+      <rect x="768" y="358" width="109" height="8" rx="4" fill="#4ADE80" />
+      <text x="768" y="384" fill="#94A3B8" font-size="11">64%  12.4 MiB (active)</text>
+
+      <text x="768" y="418" fill="#4ADE80">DN [8a20fc]</text>
+      <text x="852" y="418" fill="#CBD5E1">notes.pdf</text>
+      <text x="768" y="436" fill="#64748B" font-size="10.5">100% SHA-256 verified</text>
+    </g>
+
+    <!-- Bottom Status Bar -->
+    <rect x="0" y="470" width="960" height="30" fill="#161922" />
+    <line x1="0" y1="470" x2="960" y2="470" stroke="#23293A" stroke-width="1" />
+    <text x="14" y="489" fill="#4ADE80" font-size="11.5" font-weight="700">3 PEERS</text>
+    <text x="76" y="489" fill="#38BDF8" font-size="11.5">| LAN ONLY |</text>
+    <text x="168" y="489" fill="#4ADE80" font-size="11.5">ENCRYPTED</text>
+    <text x="248" y="489" fill="#828EA2" font-size="11.5">| mDNS:on UDP:on | #global • /help • F12: Phoenix Mode</text>
+  </g>
+
+  <rect x="0.75" y="0.75" width="958.5" height="498.5" rx="14" fill="none" stroke="#2A3248" stroke-width="1.5" />
+</svg>

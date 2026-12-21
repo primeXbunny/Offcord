@@ -1,98 +1,170 @@
 <div align="center">
 
-```text
- ██████╗ ███████╗███████╗ ██████╗ ██████╗ ██████╗ ██████╗ 
-██╔═══██╗██╔════╝██╔════╝██╔════╝██╔═══██╗██╔══██╗██╔══██╗
-██║   ██║█████╗  █████╗  ██║     ██║   ██║██████╔╝██║  ██║
-██║   ██║██╔══╝  ██╔══╝  ██║     ██║   ██║██╔══██╗██║  ██║
-╚██████╔╝██║     ██║     ╚██████╗╚██████╔╝██║  ██║██████╔╝
- ╚═════╝ ╚═╝     ╚═╝      ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚═════╝ 
-```
+<a href="https://github.com/primeXbunny/Offcord">
+  <img src="assets/banner.svg" alt="Offcord — No Internet. No Cloud. Just Connection." width="100%" />
+</a>
 
-### **"NO INTERNET. NO CLOUD. JUST CONNECTION."**
+<br />
 
-An offline-first, peer-to-peer **Linux terminal communication app** written in **Rust**.  
-Discover peers on the same LAN, chat with end-to-end encryption, host group rooms, transfer files safely, and hit **`F12`** to drop into **Phoenix Mode**.
+<h3>An offline-first, end-to-end encrypted P2P messenger built for the Linux terminal.</h3>
+<p>
+  Open Offcord on two laptops on the same Wi-Fi, Ethernet, or hotspot —<br />
+  peers discover each other automatically, drop straight into <b><code>#global</code></b> with <b>zero approval prompts</b>,<br />
+  see live typing indicators, spin up secret-code rooms, transfer files safely, and hit <b><code>F12</code></b> for <b>Phoenix Mode</b>.
+</p>
 
-![Rust](https://img.shields.io/badge/Rust-1.99%2B-orange?style=for-the-badge&logo=rust)
-![Platform](https://img.shields.io/badge/Platform-Linux-informational?style=for-the-badge&logo=linux)
-![Mode](https://img.shields.io/badge/Network-Offline%20LAN%20P2P-2ea44f?style=for-the-badge)
-![Crypto](https://img.shields.io/badge/Security-TLS%20%2B%20E2EE-blueviolet?style=for-the-badge)
-![Tests](https://img.shields.io/badge/Tests-26%20Passed-brightgreen?style=for-the-badge)
-![License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)
+<p>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202021-E57324?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" /></a>
+  <img src="https://img.shields.io/badge/Platform-Linux-2B6CB0?style=for-the-badge&logo=linux&logoColor=white" alt="Linux" />
+  <img src="https://img.shields.io/badge/Network-Offline%20LAN%20P2P-1F9D55?style=for-the-badge" alt="Offline LAN P2P" />
+  <img src="https://img.shields.io/badge/Crypto-TLS%20%2B%20E2EE-7C3AED?style=for-the-badge" alt="TLS + E2EE" />
+  <img src="https://img.shields.io/badge/Tests-30%20Passed-22C55E?style=for-the-badge" alt="30 Tests Passed" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0EA5E9?style=for-the-badge" alt="MIT License" /></a>
+</p>
+
+<p>
+  <a href="#-quick-start"><b>Quick Start</b></a> &nbsp;•&nbsp;
+  <a href="#-features"><b>Features</b></a> &nbsp;•&nbsp;
+  <a href="#-visual-tour"><b>Visual Tour</b></a> &nbsp;•&nbsp;
+  <a href="#-architecture--flows"><b>Architecture</b></a> &nbsp;•&nbsp;
+  <a href="#-security"><b>Security</b></a> &nbsp;•&nbsp;
+  <a href="#-commands--shortcuts"><b>Commands</b></a> &nbsp;•&nbsp;
+  <a href="#-roadmap"><b>Roadmap</b></a>
+</p>
 
 </div>
 
 ---
 
-## Why Offcord?
+## ✨ Features
 
-Most chat tools break the moment the internet disappears, demand a phone number or cloud account, and funnel every message through someone else's server.
-
-**Offcord** combines:
-- **Discord-style layout** in a lightweight Ratatui TUI
-- **IRC-style channels** with room invitations, passwords & key rotation
-- **LAN Messenger discovery** over Wi-Fi, Ethernet, laptop hotspot, or isolated switches
-- **Modern Rust cryptography** (TLS + mutual Ed25519 auth + X25519/ChaCha20-Poly1305 E2EE)
-- **Zero telemetry, zero cloud, zero external runtime dependencies** (bundled SQLite + pure-Rust mDNS + `ring`)
-
----
-
-## Visual Preview
-
-### Normal Mode — Discord-inspired Terminal UI
-
-```text
-+-----------------------------------------------------------------------------+
-|  OFFCORD   @Farhan   LAN CONNECTED (2)  • TLS+E2EE                 14:35:12 |
-+--------------------+-------------------------------------+------------------+
-| WORKSPACE          | # linux — Host-managed LAN room     | MEMBERS          |
-|   • status         |                                     | ● Farhan (you)   |
-|                    | 14:32 [9f31ac] Farhan: Welcome! ✓✓  | ● Alex [member]  |
-| CHANNELS           | 14:33 [a412de] Alex: Zero internet  | ● Rahul [member] |
-| > # linux          | 14:34 [b78201] Rahul: 🔥 on LAN     |                  |
-|                    |                                     +------------------+
-| DIRECT MSGS        |                                     | DROPS            |
-| ● @Alex            |                                     | ↑ [c901ab]       |
-| ● @Rahul           |                                     |   project.zip    |
-|                    +-------------------------------------+   64% 12.4 MiB   |
-| DISCOVERED         | > Type a message or /command...     |   (active)       |
-+--------------------+-------------------------------------+------------------+
-| 2 PEERS | LAN ONLY | ENCRYPTED | mDNS:on UDP:on | F12: Phoenix Mode         |
-+-----------------------------------------------------------------------------+
-```
-
-### Phoenix Mode (`F12`) — Real Linux System Monitor
-
-One keypress (`F12` or fallback `Ctrl+P`) clears the alternate screen and switches into a neutral system monitor reading **real metrics** from `/proc`, `/etc`, and `statvfs` — with **zero chat previews, zero peer/room names, zero Offcord branding, and uninterrupted background networking/transfers**.
-
-```text
-+-----------------------------------------------------------------------------+
-|  SYSMON   thinkpad-linux   load: 0.42 0.38 0.31   up: 03h 14m 22s  14:35:15 |
-+------------------------------------+----------------------------------------+
-| CPU (8 cores)                      | MEMORY                                 |
-| [████░░░░░░░░░░░░░░░░░] 18.4%      | RAM  [████████░░░░░░░░] 3.8 / 15.6 GiB |
-| ▁▂▃▂▁▂▄▃▂▁▂▃▂▁▁▂▃▂▁▂               | SWAP [░░░░░░░░░░░░░░░░] 0 B / 4.0 GiB  |
-+------------------------------------+----------------------------------------+
-| NETWORK                            | STORAGE                                |
-| IFACE     RX TOTAL  TX TOTAL  RATE | /      42.3%  84.1 GiB / 198.7 GiB     |
-| wlan0     412 MiB   128 MiB   ...  | /home  19.8%  51.2 GiB / 258.4 GiB     |
-+------------------------------------+----------------------------------------+
-| SYSTEM INFORMATION                 | LOCAL SERVICES                         |
-| OS:     Linux                      | systemd-journald   active              |
-| Kernel: 7.2.x                      | dbus-daemon        active              |
-+------------------------------------+----------------------------------------+
-| STATUS: nominal | MODE: live telemetry | F10: view  F12: toggle             |
-+-----------------------------------------------------------------------------+
-```
-
-> Press **`F10`** inside Phoenix Mode to cycle all 4 neutral themes: `monitor` (default), `file_manager`, `network`, and `editor`.
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>🌐 Instant <code>#global</code> Chat</h3>
+      Auto-joins every connected LAN peer the moment Offcord starts. <b>No <code>/approve</code>, no invites, no host SPOF</b> — every message uses pairwise X25519 + ChaCha20-Poly1305 E2EE.
+    </td>
+    <td width="33%" valign="top">
+      <h3>⌨️ Live Typing Indicators</h3>
+      Real-time <code>Alex is typing...</code> status across <b><code>#global</code></b>, direct messages, and custom rooms — throttled cleanly and automatically cleared on send or disconnect.
+    </td>
+    <td width="33%" valign="top">
+      <h3>🔒 Secret-Code Rooms</h3>
+      Run <code>/create lab</code> to enter a <b>masked secret code</b> (stored solely as an Argon2id hash). Anyone on the LAN joins with one command: <code>/room &lt;secret-code&gt;</code>.
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>🦅 Phoenix Mode (<code>F12</code>)</h3>
+      One keypress replaces the terminal with a real Linux system monitor reading live <code>/proc</code>, <code>/etc</code>, and <code>statvfs</code> telemetry — <b>4 neutral themes</b>, zero chat leakage, uninterrupted networking.
+    </td>
+    <td width="33%" valign="top">
+      <h3>📦 Offcord Drop</h3>
+      Stream files over the LAN in 64 KiB chunks with pause/resume, path-traversal protection, non-overwriting atomic saves, and end-to-end <b>SHA-256 verification</b>.
+    </td>
+    <td width="33%" valign="top">
+      <h3>🔄 Offline-Safe Auto-Updater</h3>
+      Silently checks GitHub in the background (or on demand via <code>/update</code> &amp; <code>offcord update</code>), fast-forward pulls clean checkouts, rebuilds release binaries, and stays completely quiet offline.
+    </td>
+  </tr>
+</table>
 
 ---
 
-## System Architecture
+## 🖥️ Visual Tour
 
-Offcord strictly separates UI rendering from networking, cryptography, and storage. Phoenix Mode enforces a **compile-time privacy boundary**: its renderer only receives a `SystemMetricsSnapshot` and never has access to chat state, peer lists, or notifications.
+<table>
+  <tr>
+    <th width="50%">Normal Mode — Discord-inspired TUI (<code>#global</code> + Live Typing)</th>
+    <th width="50%">Phoenix Mode — <code>F12</code> Real Linux System Monitor</th>
+  </tr>
+  <tr>
+    <td>
+      <a href="assets/preview-normal.svg">
+        <img src="assets/preview-normal.svg" alt="Offcord Normal Mode Terminal UI" width="100%" />
+      </a>
+    </td>
+    <td>
+      <a href="assets/preview-phoenix.svg">
+        <img src="assets/preview-phoenix.svg" alt="Offcord Phoenix Mode System Monitor UI" width="100%" />
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td><sub>Pairwise E2EE <code>#global</code> channel, direct messages, live typing indicator, member RTTs, and chunked Offcord Drop progress bars.</sub></td>
+    <td><sub>Compile-time privacy boundary: renderer only receives <code>SystemMetricsSnapshot</code>. Hit <code>F10</code> to cycle <code>monitor</code>, <code>file_manager</code>, <code>network</code>, and <code>editor</code>.</sub></td>
+  </tr>
+</table>
+
+---
+
+## ⚡ Quick Start
+
+> **Zero external runtime dependencies.** SQLite is bundled, mDNS is pure Rust, and TLS uses `ring` — you only need `rustc`/`cargo` and `gcc`.
+
+### 1. Build & Install
+
+```bash
+git clone https://github.com/primeXbunny/Offcord.git
+cd Offcord
+cargo build --release
+
+# Optional: symlink so you can run `offcord` from anywhere
+mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offcord
+```
+
+### 2. Launch & Connect
+
+```bash
+# Default launch — auto-discovers LAN peers & opens straight into #global
+./target/release/offcord --username Farhan
+
+# Manual connect (if your router blocks multicast / mDNS)
+./target/release/offcord --username Farhan --connect 192.168.1.105
+
+# Send a file directly from the CLI (Offcord Drop)
+./target/release/offcord drop ./project.zip --connect 192.168.1.105:45454
+
+# Launch straight into Phoenix Mode
+./target/release/offcord --phoenix --theme monitor
+
+# Check for GitHub updates manually (or pass --no-update to stay 100% offline)
+./target/release/offcord update
+```
+
+### 3. Test Two Isolated Instances Locally
+
+```bash
+# Terminal 1
+./target/release/offcord --username Alice --port 45454 --data-dir /tmp/offcord-alice --no-discovery
+
+# Terminal 2
+./target/release/offcord --username Bob --port 45464 --data-dir /tmp/offcord-bob --no-discovery --connect 127.0.0.1:45454
+```
+
+<sub>Both terminals drop straight into <b><code>#global</code></b> and can chat immediately. Try <code>/create lab</code> on Alice (enter a secret code) and <code>/room &lt;secret-code&gt;</code> on Bob!</sub>
+
+---
+
+## ⚔️ Offcord vs. Cloud Chat
+
+| Capability | Cloud Chat (Discord / Slack) | Offcord |
+| :--- | :---: | :---: |
+| Works with **zero internet** | ❌ | ✅ LAN / Wi-Fi / Ethernet / Hotspot |
+| Account, email, or phone required | Required | **None** (local Ed25519 identity) |
+| Central servers & telemetry | Always | **Zero** |
+| Instant auto-joined `#global` chat | N/A | **✅ Pairwise E2EE mesh** |
+| Secret-code private rooms | Link / invite | **✅ `/create` + `/room <code>`** |
+| Instant system-monitor disguise | ❌ | **✅ `F12` Phoenix Mode** |
+| Binary footprint & dependencies | Heavy Electron / Web | **Single Rust binary** |
+
+---
+
+## 🏗️ Architecture & Flows
+
+### System Architecture
+
+Offcord isolates UI rendering from networking, cryptography, storage, and updates. Phoenix Mode enforces a **compile-time privacy boundary** — it never touches chat state, peer lists, or notifications.
 
 ```mermaid
 flowchart LR
@@ -105,12 +177,13 @@ flowchart LR
         State["AppState & Commands"]
         Notif["NotificationManager\n(Silent in Phoenix)"]
         Metrics["Real Linux Collector\n(/proc, /etc, statvfs)"]
+        Updater["GitHub Auto-Updater\n(ff-only + cargo build)"]
     end
 
     subgraph Engines["Backend Engines (Keep Running in Phoenix)"]
         Net["NetworkManager\n(TCP/TLS + mDNS + UDP)"]
         Crypto["Security & E2EE\n(Ed25519 / X25519 / AEAD)"]
-        Rooms["RoomManager\n(Host-Managed + Key Rotate)"]
+        Rooms["#global Mesh &\nSecret-Code Rooms"]
         Drop["Offcord Drop\n(64 KiB Chunk Streaming)"]
         DB[("SQLite (Bundled)\nEncrypted at Rest")]
     end
@@ -122,245 +195,206 @@ flowchart LR
     State --> Rooms
     State --> Drop
     State --> DB
+    State -.-> Updater
     Net <--> Crypto
     Rooms <--> Crypto
 ```
 
----
-
-## Discovery, Authentication & E2EE Flow
-
-Discovery announcements (mDNS / UDP broadcast) are **always treated as untrusted**. Every connection must pass TLS setup **plus** mutual Ed25519 challenge-response authentication and TOFU key pinning before a single message is accepted.
+### Discovery, Mutual Auth & Instant `#global` Flow
 
 ```mermaid
 sequenceDiagram
     participant A as Peer A (Alice)
-    participant LAN as Local Network (No Internet)
+    participant LAN as Local Network (Offline)
     participant B as Peer B (Bob)
 
     A->>LAN: mDNS (_offcord._tcp.local.) + UDP :45455 Beacon
     LAN-->>B: Untrusted Discovery Hint
     A->>B: TCP :45454 + TLS Handshake (rustls/ring)
-    Note over A,B: Transport encrypted; identity NOT trusted yet
     A->>B: HandshakeInit (ID, Ed25519/X25519 pubkeys, nonceA)
     B->>B: Check version, blocklist & TOFU key pin
     B-->>A: HandshakeResponse (pubkeys, nonceB, Ed25519 sig)
-    A->>A: Verify sig & TOFU key pin
     A->>B: HandshakeConfirm (Ed25519 sig)
-    Note over A,B: Both peers auto-approved into #global (blocked peers still rejected)
-    A->>B: DirectMessage (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Sig)
-    B-->>A: MessageAck (Delivered)
+    Note over A,B: Auto-approved into #global (blocked peers still rejected)
+    A->>B: TypingIndicator (room_id: #global)
+    A->>B: RoomMessage #global (X25519 + ChaCha20-Poly1305 + Sig)
 ```
 
----
+### Secret-Code Room Flow (`/create` → `/room <code>`)
 
-## Phoenix Mode Transition Flow
+```mermaid
+flowchart LR
+    H["Host: /create lab"] --> P["Masked Secret-Code Prompt\n(skipped in typing & history)"]
+    P --> A["Hash with Argon2id\n(never stored in plaintext)"]
+    M["Member: /room &lt;code&gt;"] --> B["TLS Broadcast Join Request\nto connected LAN peers"]
+    B --> V{"Only host whose\nhash matches replies"}
+    V -- Match --> K["Send RoomJoinResponse\n(encrypted room key + sync)"]
+    K --> J["Member auto-enters #lab"]
+```
+
+### Phoenix Mode (`F12`) & Offcord Drop Pipelines
 
 ```mermaid
 stateDiagram-v2
     [*] --> NormalMode
-    NormalMode --> PhoenixMode: Press F12 / Ctrl+P / /phoenix
-    PhoenixMode --> PhoenixMode: F10 (cycle monitor / file_manager / network / editor)
-    PhoenixMode --> NormalMode: Press F12 / Ctrl+P / /normal
+    NormalMode --> PhoenixMode: F12 / Ctrl+P / /phoenix
+    PhoenixMode --> PhoenixMode: F10 (monitor / file_manager / network / editor)
+    PhoenixMode --> NormalMode: F12 / Ctrl+P / /normal
 
     note right of PhoenixMode
         • Clears alternate screen buffer
-        • Drops queued chat notification previews
-        • Renders ONLY real Linux telemetry
-        • Peers, E2EE chat & file drops keep running
-    end note
-
-    note left of NormalMode
-        • Restores previous conversation
-        • Reloads messages received while hidden
+        • Silences toast notifications
+        • Shows ONLY real Linux metrics
+        • Chat, drops & updater keep running
     end note
 ```
-
----
-
-## Offcord Drop — Secure File Transfer Flow
 
 ```mermaid
 flowchart TD
-    S["Sender: /file ./archive.zip or\noffcord drop ./archive.zip --connect IP"] --> H["Compute streaming SHA-256\n(never loads whole file into RAM)"]
-    H --> O["Send FileOffer\n(sanitized name, size, sha256)"]
-    O --> G{"Recipient approves?\n(/accept ID)"}
+    S["/file ./archive.zip or\noffcord drop ./archive.zip --connect IP"] --> H["Streaming SHA-256"]
+    H --> O["FileOffer (sanitized name, size, sha256)"]
+    O --> G{"/accept ID ?"}
     G -- No --> R["FileReject"]
-    G -- Yes --> C["Stream 64 KiB FileChunks\ninto .offcord.part (0644 perms)"]
-    C --> P["Pause / Resume supported\nvia byte offset"]
-    P --> V{"Final SHA-256\nmatches offer?"}
-    V -- No --> F["Delete .offcord.part\n& report FileError"]
-    V -- Yes --> M["Atomic rename to unique\nnon-overwriting filename"]
-    M --> D["FileComplete\n(never auto-opened/executed)"]
+    G -- Yes --> C["64 KiB Chunks → .offcord.part (0644)"]
+    C --> V{"SHA-256 matches?"}
+    V -- No --> F["Delete .offcord.part + FileError"]
+    V -- Yes --> M["Atomic non-overwrite rename ✓"]
 ```
 
 ---
 
-## Security Matrix
+## 🔐 Security
 
-| Layer | Mechanism | What It Protects |
-| --- | --- | --- |
+> [!IMPORTANT]
+> **Honest Threat Model**
+> - Because there is no online CA on an offline LAN, TLS uses self-signed certificates and **peer identity is enforced at the application layer** via mutual Ed25519 signatures and strict TOFU key-pinning (silent key swaps are refused).
+> - New non-blocked peers are auto-approved into `#global` for frictionless LAN chat. Use `/block <USER>` to permanently block and disconnect any peer.
+> - **Phoenix Mode** protects against casual shoulder-surfing only — it does not conceal processes, files, or sockets from OS-level inspection tools.
+
+<details>
+<summary><b>View Full Security Matrix</b></summary>
+
+<br />
+
+| Layer | Mechanism | Protection |
+| :--- | :--- | :--- |
 | **Transport** | `rustls` TLS (`ring` backend) | Passive LAN sniffing of TCP frames |
 | **Peer Auth** | Mutual Ed25519 challenge-response + TOFU pinning | Impersonation, silent key-swap MITM, blocked peers |
-| **Direct Messages** | `X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305` + Ed25519 sig | True end-to-end confidentiality & authenticity |
-| **Group Rooms** | Random 256-bit symmetric room key (distributed via pairwise E2EE, rotated on kick/leave) | Non-members & removed members *(room host holds key in v0.1.0)* |
-| **Room Passwords** | Argon2id PHC hash | Stored on host without plaintext password |
-| **Local Database** | SQLite encrypted-at-rest (`ChaCha20-Poly1305`, `0600` perms) + optional Argon2id `--passphrase` | Stored message contents & identity keys |
-| **File Transfers** | Path traversal stripping, dotfile prefixing, non-overwrite rename, `0644` perms, SHA-256 | Overwrites, traversal, tampering, accidental execution |
-| **DoS Guards** | `2 MiB` max frame, `64` max connections, token-bucket rate limit, ANSI control-char stripping | Floods, OOM frames, terminal escape injection |
+| **DMs & `#global`** | `X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305` + Ed25519 sig | Pairwise end-to-end confidentiality & AAD-bound authenticity |
+| **Custom Rooms** | Random 256-bit room key (rotated on kick/leave) | Non-members & removed members |
+| **Room Secret Codes** | Argon2id PHC hash + masked composer input | Zero plaintext secret storage; excluded from history & typing |
+| **Local Database** | SQLite encrypted at rest (`ChaCha20-Poly1305`, `0600`) + optional `--passphrase` | Stored messages & identity keys |
+| **File Transfers** | Path traversal strip, dotfile prefix, non-overwrite rename, `0644`, SHA-256 | Overwrites, traversal, tampering, accidental execution |
+| **DoS Guards** | `2 MiB` max frame, `64` max connections, token-bucket limit, ANSI strip | Floods, OOM frames, terminal escape injection |
+| **Auto-Updater** | Clean-tree check, `GIT_TERMINAL_PROMPT=0`, `--ff-only` only, captured stdio | Never clobbers local edits, never hangs offline, never corrupts TUI |
 
-> **Honest Security Notes**
-> - TLS uses self-signed local certificates because there is no centralized CA offline; authentication is enforced at the application layer via mutual Ed25519 signatures and pinning.
-> - **Phoenix Mode** is shortcut-only visual privacy against shoulder-surfing. It does **not** hide processes, files, network traffic, or terminal scrollback from OS tools.
-
----
-
-## Quick Start
-
-### Build from Source
-
-Requires only `rustc`/`cargo` and `gcc` (SQLite is bundled, mDNS is pure Rust, TLS uses `ring` — no CMake or `libsqlite3-dev` needed):
-
-```bash
-git clone https://github.com/primeXbunny/Offcord.git
-cd Offcord
-cargo build --release
-```
-
-### Run
-
-```bash
-# Default launch (auto-discovers LAN peers via mDNS + UDP)
-./target/release/offcord --username Farhan
-
-# Connect manually (if multicast/mDNS is blocked by router or firewall)
-./target/release/offcord --username Farhan --connect 192.168.1.105
-
-# Launch directly into Phoenix Mode (System Monitor)
-./target/release/offcord --phoenix --theme monitor
-
-# Send a file directly via CLI (Offcord Drop)
-./target/release/offcord drop ./project.zip --connect 192.168.1.105:45454
-
-# Protect local SQLite database with an Argon2id-wrapped passphrase
-./target/release/offcord --username Farhan --passphrase "your-passphrase"
-```
-
-### Test Two Computers on an Isolated LAN
-
-```bash
-# Computer A (Wi-Fi / Ethernet / hotspot — no internet required)
-offcord --username Alice
-
-# Computer B
-offcord --username Bob
-
-# If discovery is blocked, connect manually from B:
-/connect <COMPUTER_A_IP>:45454
-
-# Both peers automatically enter #global chat — no approval needed!
-```
-
-### Test Two Isolated Instances on One Machine
-
-```bash
-# Terminal 1
-offcord --username Alice --port 45454 --data-dir /tmp/offcord-alice --no-discovery
-
-# Terminal 2
-offcord --username Bob --port 45464 --data-dir /tmp/offcord-bob --no-discovery --connect 127.0.0.1:45454
-```
+</details>
 
 ---
 
-## Slash Commands & Shortcuts
+## ⌨️ Commands & Shortcuts
+
+<details open>
+<summary><b>Quick Reference (click to collapse)</b></summary>
+
+<br />
 
 | Shortcut / Command | Description |
-| --- | --- |
+| :--- | :--- |
 | `F12` / `Ctrl+P` | Toggle **Phoenix Mode** instantly (works anywhere) |
 | `F10` *(in Phoenix)* | Cycle neutral themes (`monitor` → `file_manager` → `network` → `editor`) |
-| `Tab` / `Shift+Tab` | Switch channels / direct conversations |
-| `PgUp` / `PgDn` | Scroll message history |
-| `F1` / `F2` | Toggle Help overlay / Members & Drops panel |
-| `/connect IP[:PORT]` | Manually connect to a LAN peer |
-| `/block USER` | Block & disconnect a peer |
-| `/users` · `/me` · `/ping USER` | Inspect peers, your device identity, or live RTT |
-| `/msg USER TEXT` | Send encrypted direct message |
-| `/create ROOM [CODE]` · `/room CODE` | Create a secret-code room (prompts interactively) or join with `/room <code>` |
-| `/invite USER` · `/kick USER` · `/leave` | Manage room membership (kick rotates room key) |
+| `Tab` / `Shift+Tab` | Switch `#global`, `status`, custom rooms, and DMs |
+| `PgUp` / `PgDn` · `F1` · `F2` | Scroll history · Toggle Help · Toggle Members & Drops |
+| `/create ROOM [CODE]` | Create a private room (prompts interactively with masked input if omitted) |
+| `/room CODE` | Join a private room using its secret code |
+| `/join ROOM [CODE]` · `/invite USER` · `/kick USER` · `/leave` | Manage custom rooms (kick rotates room key) |
+| `/msg USER TEXT` | Send an encrypted direct message |
+| `/connect IP[:PORT]` · `/disconnect USER` · `/block USER` | Manage LAN peer connections and blocklist |
+| `/users` · `/me` · `/ping USER` · `/network` | Inspect peers, identity fingerprint, RTT, and interfaces |
 | `/file PATH` | Offer a file to the active DM peer |
 | `/accept` · `/reject` · `/pause` · `/resume` · `/cancel <ID>` | Control Offcord Drop transfers |
 | `/edit` · `/delete` · `/reply` · `/react <ID> ...` | Edit, delete, reply to, or react to messages |
 | `/search TEXT` · `/history` | Search encrypted local SQLite history |
-| `/network` | Show real interfaces, ports, mDNS/UDP state & traffic counters |
-| `/settings` · `/update` · `/phoenix [THEME]` · `/normal` · `/quit` | Settings, GitHub auto-update, mode switching, graceful exit |
+| `/update` | Check GitHub and auto-update / rebuild Offcord |
+| `/settings` · `/phoenix [THEME]` · `/normal` · `/quit` | Settings, mode switching, graceful exit |
+
+</details>
 
 ---
 
-## Repository Map
+## 🗂️ Project Layout
+
+<details>
+<summary><b>View Repository Map</b></summary>
 
 ```text
 Offcord/
+├── assets/
+│   ├── banner.svg           # Vector hero banner
+│   ├── preview-normal.svg   # Normal Mode (#global + typing) terminal mockup
+│   └── preview-phoenix.svg  # Phoenix Mode (SYSMON) terminal mockup
 ├── src/
-│   ├── main.rs            # CLI (clap) & file-based privacy-safe logging
-│   ├── lib.rs             # Crate exports
-│   ├── config.rs          # TOML config, XDG paths & validation
-│   ├── identity/          # Ed25519 + X25519 identity & fingerprints
-│   ├── protocol/          # Versioned length-prefixed wire frames
-│   ├── security/          # TLS (rustls/ring), E2EE AEAD, Argon2id, rate limiter
-│   ├── storage/           # Bundled SQLite (11 tables, migrations, encrypted at rest)
-│   ├── network/           # mDNS, UDP fallback, TCP/TLS manager, diagnostics
-│   ├── messaging/         # Pairwise E2EE DM seal/open & signatures
-│   ├── rooms/             # Host-managed group rooms & RoomStateBackend trait
-│   ├── transfer/          # Offcord Drop chunked streaming & SHA-256 verification
-│   ├── notifications/     # Notification queue with silent Phoenix suppression
-│   ├── phoenix/           # Controller, shortcuts, privacy guard, /proc metrics, 4 themes
-│   ├── ui/                # TerminalGuard, Normal TUI, strict renderer dispatcher
-│   └── app/               # AppState, slash commands & Tokio runtime loop
+│   ├── main.rs              # CLI (clap), `drop` & `update` subcommands
+│   ├── lib.rs               # Crate exports
+│   ├── config.rs            # TOML config, XDG paths & [update] settings
+│   ├── identity/            # Ed25519 + X25519 identity & fingerprints
+│   ├── protocol/            # Versioned length-prefixed wire frames
+│   ├── security/            # TLS (rustls/ring), E2EE AEAD, Argon2id, rate limit
+│   ├── storage/             # Bundled SQLite (encrypted at rest, migrations)
+│   ├── network/             # mDNS, UDP fallback, TCP/TLS manager, diagnostics
+│   ├── messaging/           # Pairwise E2EE DM seal/open & signatures
+│   ├── rooms/               # #global pairwise E2EE mesh & secret-code rooms
+│   ├── transfer/            # Offcord Drop chunked streaming & SHA-256
+│   ├── notifications/       # Toast queue with silent Phoenix suppression
+│   ├── updater/             # Non-blocking GitHub ff-only + rebuild auto-updater
+│   ├── phoenix/             # Controller, privacy guard, /proc metrics, 4 themes
+│   ├── ui/                  # TerminalGuard, Normal TUI, strict renderer split
+│   └── app/                 # AppState, slash commands & Tokio runtime loop
 ├── tests/
-│   ├── integration.rs     # Live loopback TLS + Ed25519 + E2EE DM + Drop transfer tests
-│   └── phoenix_privacy.rs # Zero-leakage checks across all 4 Phoenix themes
-├── docs/                  # Architecture, protocol, networking, security, phoenix, install
-└── config.example.toml    # Annotated sample configuration
+│   ├── integration.rs       # Live TLS + Ed25519 + #global + DM + Drop + blocklist
+│   └── phoenix_privacy.rs   # Zero-leakage checks across all 4 Phoenix themes
+├── docs/                    # Architecture, protocol, networking, security, install
+└── config.example.toml      # Annotated sample configuration
 ```
 
----
-
-## Documentation
-
-- [Architecture](docs/architecture.md)
-- [Wire Protocol](docs/protocol.md)
-- [Networking & Isolation](docs/networking.md)
-- [Security & Threat Model](docs/security.md)
-- [Phoenix Mode](docs/phoenix.md)
-- [Installation & Two-Computer Testing](docs/installation.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security Policy](SECURITY.md)
+</details>
 
 ---
 
-## Roadmap & Known Limitations (v0.1.0)
+## 🗺️ Roadmap
 
 - [x] Offline P2P discovery (`mDNS` + `UDP` fallback + manual IP)
 - [x] TLS transport + mutual Ed25519 authentication + TOFU pinning
-- [x] Pairwise E2EE direct messaging, ACKs, edit/delete, reply, reactions, offline queue
-- [x] Host-managed group rooms with Argon2id passwords & room-key rotation
+- [x] Zero-approval, auto-joined **`#global`** E2EE LAN chat
+- [x] Live typing indicators across `#global`, DMs & custom rooms
+- [x] Secret-code private rooms with masked `/create` prompt & `/room <code>`
 - [x] Offcord Drop streaming transfers with pause/resume & SHA-256 verification
 - [x] Phoenix Mode (`F12`) with real Linux metrics & 4 neutral themes
-- [ ] Replicated/decentralized rooms (v0.1.0 uses a temporary room host)
-- [ ] Room-level edits & typing relay
-- [ ] Automatic background reconnect loop for offline approved peers
-- [ ] Packaging (AUR PKGBUILD, `.deb`, `.rpm`, AppImage)
+- [x] Offline-safe GitHub auto-updater (`/update`, `offcord update`, background check)
+- [ ] Decentralized / CRDT-replicated custom rooms (no temporary host)
+- [ ] Packaging (AUR `PKGBUILD`, `.deb`, `.rpm`, AppImage)
 - [ ] Voice rooms, clipboard sharing, markdown rendering & syntax highlighting
 
 ---
 
-## License
+## 📚 Documentation
 
-MIT License — see [LICENSE](LICENSE).
+| Guide | Topics |
+| :--- | :--- |
+| [Architecture](docs/architecture.md) | Module boundaries & runtime lifecycle |
+| [Wire Protocol](docs/protocol.md) | Framing, packet types & versioning |
+| [Networking & Isolation](docs/networking.md) | mDNS, UDP fallback, hotspots & firewalls |
+| [Security & Threat Model](docs/security.md) | Crypto design, key pinning & limits |
+| [Phoenix Mode](docs/phoenix.md) | Privacy boundary, shortcuts & themes |
+| [Installation & Testing](docs/installation.md) | Two-computer LAN setup & isolated tests |
+| [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) | How to contribute & report issues |
+
+---
 
 <div align="center">
 
-**Built in Rust. Powered by your local network. Owned by nobody.**
+<sub>MIT License — see <a href="LICENSE">LICENSE</a>.</sub><br /><br />
+<b>Built in Rust. Powered by your local network. Owned by nobody.</b><br />
+<sub>If Offcord helps you stay connected off-grid, consider leaving a ⭐!</sub>
 
 </div>
