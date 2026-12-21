@@ -10,7 +10,7 @@
 <p>
   Open Offcord on two laptops on the same Wi-Fi, Ethernet, or hotspot —<br />
   peers discover each other automatically, drop straight into <b><code>#global</code></b> with <b>zero approval prompts</b>,<br />
-  see live typing indicators, spin up secret-code rooms, transfer files safely, and hit <b><code>F12</code></b> for <b>Phoenix Mode</b>.
+  see live typing indicators, spin up secret-code rooms, transfer files safely, and hit <b><code>F12</code></b> for <b>Phoenix Mode</b> (a realistic package-install decoy screen).
 </p>
 
 <p>
@@ -56,7 +56,7 @@
   <tr>
     <td width="33%" valign="top">
       <h3>🦅 Phoenix Mode (<code>F12</code>)</h3>
-      One keypress replaces the terminal with a real Linux system monitor reading live <code>/proc</code>, <code>/etc</code>, and <code>statvfs</code> telemetry — <b>4 neutral themes</b>, zero chat leakage, uninterrupted networking.
+      One keypress replaces the terminal with a <b>realistic Linux package-installation screen</b> (apt/dpkg-style progress, unpacking, setup) — zero chat leakage, uninterrupted networking/transfers in the background.
     </td>
     <td width="33%" valign="top">
       <h3>📦 Offcord Drop</h3>
@@ -76,7 +76,7 @@
 <table>
   <tr>
     <th width="50%">Normal Mode — Discord-inspired TUI (<code>#global</code> + Live Typing)</th>
-    <th width="50%">Phoenix Mode — <code>F12</code> Real Linux System Monitor</th>
+    <th width="50%">Phoenix Mode — <code>F12</code> Package-Install Decoy Screen</th>
   </tr>
   <tr>
     <td>
@@ -92,7 +92,7 @@
   </tr>
   <tr>
     <td><sub>Pairwise E2EE <code>#global</code> channel, direct messages, live typing indicator, member RTTs, and chunked Offcord Drop progress bars.</sub></td>
-    <td><sub>Compile-time privacy boundary: renderer only receives <code>SystemMetricsSnapshot</code>. Hit <code>F10</code> to cycle <code>monitor</code>, <code>file_manager</code>, <code>network</code>, and <code>editor</code>.</sub></td>
+    <td><sub>Compile-time privacy boundary: renderer never receives chat/peer/notification state. Phoenix shows a realistic package-install decoy (download/unpack/setup progress) while Offcord keeps running.</sub></td>
   </tr>
 </table>
 
@@ -125,8 +125,8 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 # Send a file directly from the CLI (Offcord Drop)
 ./target/release/offcord drop ./project.zip --connect 192.168.1.105:45454
 
-# Launch straight into Phoenix Mode
-./target/release/offcord --phoenix --theme monitor
+# Launch straight into Phoenix Mode (package-install decoy screen)
+./target/release/offcord --phoenix
 
 # Check for GitHub updates manually (or pass --no-update to stay 100% offline)
 ./target/release/offcord update
@@ -155,7 +155,7 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 | Central servers & telemetry | Always | **Zero** |
 | Instant auto-joined `#global` chat | N/A | **✅ Pairwise E2EE mesh** |
 | Secret-code private rooms | Link / invite | **✅ `/create` + `/room <code>`** |
-| Instant system-monitor disguise | ❌ | **✅ `F12` Phoenix Mode** |
+| Instant shoulder-surfing decoy screen | ❌ | **✅ `F12` Phoenix Mode** |
 | Binary footprint & dependencies | Heavy Electron / Web | **Single Rust binary** |
 
 ---
@@ -164,13 +164,13 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 
 ### System Architecture
 
-Offcord isolates UI rendering from networking, cryptography, storage, and updates. Phoenix Mode enforces a **compile-time privacy boundary** — it never touches chat state, peer lists, or notifications.
+Offcord isolates UI rendering from networking, cryptography, storage, and updates. Phoenix Mode enforces a **compile-time privacy boundary** — it never touches chat state, peer lists, or notifications, and renders only a neutral package-installation decoy screen.
 
 ```mermaid
 flowchart LR
     subgraph UI["Terminal UI Layer"]
         Normal["Normal Mode\n(Ratatui Discord Layout)"]
-        Phoenix["Phoenix Mode\n(4 Neutral Themes)"]
+        Phoenix["Phoenix Mode\n(Package-Install Decoy)"]
     end
 
     subgraph Core["Application Core"]
@@ -238,13 +238,12 @@ flowchart LR
 stateDiagram-v2
     [*] --> NormalMode
     NormalMode --> PhoenixMode: F12 / Ctrl+P / /phoenix
-    PhoenixMode --> PhoenixMode: F10 (monitor / file_manager / network / editor)
     PhoenixMode --> NormalMode: F12 / Ctrl+P / /normal
 
     note right of PhoenixMode
         • Clears alternate screen buffer
         • Silences toast notifications
-        • Shows ONLY real Linux metrics
+        • Shows realistic apt/dpkg install progress
         • Chat, drops & updater keep running
     end note
 ```
@@ -301,8 +300,7 @@ flowchart TD
 
 | Shortcut / Command | Description |
 | :--- | :--- |
-| `F12` / `Ctrl+P` | Toggle **Phoenix Mode** instantly (works anywhere) |
-| `F10` *(in Phoenix)* | Cycle neutral themes (`monitor` → `file_manager` → `network` → `editor`) |
+| `F12` / `Ctrl+P` | Toggle **Phoenix Mode** instantly (package-install decoy screen) |
 | `Tab` / `Shift+Tab` | Switch `#global`, `status`, custom rooms, and DMs |
 | `PgUp` / `PgDn` · `F1` · `F2` | Scroll history · Toggle Help · Toggle Members & Drops |
 | `/create ROOM [CODE]` | Create a private room (prompts interactively with masked input if omitted) |
@@ -316,7 +314,7 @@ flowchart TD
 | `/edit` · `/delete` · `/reply` · `/react <ID> ...` | Edit, delete, reply to, or react to messages |
 | `/search TEXT` · `/history` | Search encrypted local SQLite history |
 | `/update` | Check GitHub and auto-update / rebuild Offcord |
-| `/settings` · `/phoenix [THEME]` · `/normal` · `/quit` | Settings, mode switching, graceful exit |
+| `/settings` · `/phoenix` · `/normal` · `/quit` | Settings, mode switching, graceful exit |
 
 </details>
 
@@ -332,7 +330,7 @@ Offcord/
 ├── assets/
 │   ├── banner.svg           # Vector hero banner
 │   ├── preview-normal.svg   # Normal Mode (#global + typing) terminal mockup
-│   └── preview-phoenix.svg  # Phoenix Mode (SYSMON) terminal mockup
+│   └── preview-phoenix.svg  # Phoenix Mode preview mockup
 ├── src/
 │   ├── main.rs              # CLI (clap), `drop` & `update` subcommands
 │   ├── lib.rs               # Crate exports
@@ -347,12 +345,12 @@ Offcord/
 │   ├── transfer/            # Offcord Drop chunked streaming & SHA-256
 │   ├── notifications/       # Toast queue with silent Phoenix suppression
 │   ├── updater/             # Non-blocking GitHub ff-only + rebuild auto-updater
-│   ├── phoenix/             # Controller, privacy guard, /proc metrics, 4 themes
+│   ├── phoenix/             # Controller, privacy guard, metrics, package-install decoy screen
 │   ├── ui/                  # TerminalGuard, Normal TUI, strict renderer split
 │   └── app/                 # AppState, slash commands & Tokio runtime loop
 ├── tests/
 │   ├── integration.rs       # Live TLS + Ed25519 + #global + DM + Drop + blocklist
-│   └── phoenix_privacy.rs   # Zero-leakage checks across all 4 Phoenix themes
+│   └── phoenix_privacy.rs   # Zero-leakage checks for Phoenix Mode
 ├── docs/                    # Architecture, protocol, networking, security, install
 └── config.example.toml      # Annotated sample configuration
 ```
@@ -369,7 +367,7 @@ Offcord/
 - [x] Live typing indicators across `#global`, DMs & custom rooms
 - [x] Secret-code private rooms with masked `/create` prompt & `/room <code>`
 - [x] Offcord Drop streaming transfers with pause/resume & SHA-256 verification
-- [x] Phoenix Mode (`F12`) with real Linux metrics & 4 neutral themes
+- [x] Phoenix Mode (`F12`) realistic package-install decoy screen (privacy-safe)
 - [x] Offline-safe GitHub auto-updater (`/update`, `offcord update`, background check)
 - [ ] Decentralized / CRDT-replicated custom rooms (no temporary host)
 - [ ] Packaging (AUR `PKGBUILD`, `.deb`, `.rpm`, AppImage)
@@ -385,7 +383,7 @@ Offcord/
 | [Wire Protocol](docs/protocol.md) | Framing, packet types & versioning |
 | [Networking & Isolation](docs/networking.md) | mDNS, UDP fallback, hotspots & firewalls |
 | [Security & Threat Model](docs/security.md) | Crypto design, key pinning & limits |
-| [Phoenix Mode](docs/phoenix.md) | Privacy boundary, shortcuts & themes |
+| [Phoenix Mode](docs/phoenix.md) | Privacy boundary, shortcuts & decoy screen |
 | [Installation & Testing](docs/installation.md) | Two-computer LAN setup & isolated tests |
 | [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) | How to contribute & report issues |
 
