@@ -1,0 +1,1167 @@
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use chrono::Utc;
+use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use futures::StreamExt;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::app::commands::{handle_submit, parse_connect_addr};
+use crate::app::state::{AppState, OverlayView, PeerEntry, SelectedConversation};
+use crate::config::{AppConfig, DEFAULT_TCP_PORT};
+use crate::identity::PeerTrust;
+use crate::messaging::{open_direct_edit, open_direct_message, seal_direct_message, verify_delete};
+use crate::network::{
+    discovery::DiscoveryConfig, start_discovery, DiscoveredPeer, NetworkCommand, NetworkEvent,
+    NetworkManager,
+};
+use crate::phoenix::PhoenixTheme;
+use crate::protocol::{AckStatus, Packet};
+use crate::rooms::{decrypt_room_key_from_peer, open_room_message, RoomState, RoomStateBackend};
+use crate::storage::{Storage, StoredMessage};
+use crate::transfer::TransferState;
+use crate::ui::{render_app, TerminalGuard};
+
+pub async fn run_tui(
+    config: AppConfig,
+    data_dir: &Path,
+    passphrase: Option<&str>,
+    start_phoenix: bool,
+    phoenix_theme: Option<PhoenixTheme>,
+) -> Result<()> {
+    let db_path = data_dir.join("offcord.db");
+    let storage = Storage::open(&db_path, config.storage.encrypt_at_rest, passphrase)?;
+    if config.storage.retention_days > 0 {
+        let _ = storage.apply_retention(config.storage.retention_days);
+    }
+
+    let identity = storage.load_or_create_identity(
+        &config.profile.username,
+        &config.profile.device_name,
+    )?;
+
+    let mut state = AppState::new(config.clone(), identity.clone(), storage.clone());
+    if start_phoenix {
+        state.phoenix.enter(phoenix_theme);
+        state.notifications.set_silent(true);
+    }
+
+    let cancel = CancellationToken::new();
+    let (net_event_tx, mut net_event_rx) = mpsc::channel::<NetworkEvent>(512);
+
+    let net_mgr = NetworkManager::start(
+        identity.clone(),
+        config.network.clone(),
+        storage.clone(),
+        config.security.require_tls,
+        config.security.auto_approve_peers,
+        config.security.rate_limit_per_sec,
+        config.security.max_frame_bytes,
+        net_event_tx.clone(),
+        cancel.clone(),
+    )
+    .await?;
+
+    state.listen_addr = Some(net_mgr.local_addr);
+    let net_cmd = net_mgr.command_sender();
+
+    // Start discovery unless disabled.
+    let discovery_handle = if !config.network.no_discovery {
+        let (disc_tx, mut disc_rx) = mpsc::channel::<DiscoveredPeer>(128);
+        let handle = start_discovery(
+            DiscoveryConfig {
+                installation_id: identity.installation_id,
+                username: identity.username.clone(),
+                device_name: identity.device_name.clone(),
+                short_fingerprint: identity.short_fingerprint(),
+                tcp_port: net_mgr.local_addr.port(),
+                discovery_port: config.network.discovery_port,
+                interface: config.network.interface.clone(),
+                enable_mdns: config.network.enable_mdns,
+                enable_udp_fallback: config.network.enable_udp_fallback,
+            },
+            disc_tx,
+            cancel.clone(),
+        );
+        state.mdns_active = handle.mdns_active;
+        state.udp_active = handle.udp_active;
+
+        let fwd_tx = net_event_tx.clone();
+        let fwd_cancel = cancel.clone();
+        tokio::spawn(async move {
+            while let Some(peer) = tokio::select! {
+                _ = fwd_cancel.cancelled() => None,
+                p = disc_rx.recv() => p,
+            } {
+                let _ = fwd_tx.send(NetworkEvent::PeerDiscovered(peer)).await;
+            }
+        });
+        Some(handle)
+    } else {
+        state.push_notice("INFO", "Automatic peer discovery disabled (--no-discovery).");
+        None
+    };
+
+    // Connect to any configured `--connect` targets immediately.
+    for target in &config.network.connect_peers {
+        match parse_connect_addr(target, DEFAULT_TCP_PORT) {
+            Ok(addr) => {
+                let _ = net_cmd.send(NetworkCommand::Connect { addr }).await;
+                state.push_notice("INFO", format!("Connecting to {addr}..."));
+            }
+            Err(e) => state.push_notice("ERR", e.to_string()),
+        }
+    }
+
+    let mut guard = TerminalGuard::enter()?;
+    let mut term_events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut last_metrics_refresh = Instant::now();
+
+    loop {
+        if state.phoenix.take_clear_request() {
+            let _ = guard.clear_screen();
+        }
+        state.diagnostics = Some(net_mgr.counters.snapshot());
+        guard.terminal.draw(|f| render_app(f, &state))?;
+
+        if state.should_quit {
+            break;
+        }
+
+        tokio::select! {
+            maybe_term = term_events.next() => {
+                match maybe_term {
+                    Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => {
+                        handle_key_event(&mut state, key, &net_cmd).await?;
+                    }
+                    Some(Ok(TermEvent::Resize(_, _))) => {
+                        // Ratatui automatically adapts on next draw.
+                    }
+                    Some(Err(e)) => {
+                        warn!(error = %e, "terminal event error");
+                    }
+                    _ => {}
+                }
+            }
+            Some(net_evt) = net_event_rx.recv() => {
+                handle_network_event(&mut state, net_evt, &net_cmd).await?;
+            }
+            _ = tick.tick() => {
+                if state.phoenix.is_active() && last_metrics_refresh.elapsed() >= Duration::from_secs(1) {
+                    state.phoenix.tick_metrics();
+                    last_metrics_refresh = Instant::now();
+                }
+            }
+        }
+    }
+
+    if let Some(h) = discovery_handle {
+        h.shutdown();
+    }
+    cancel.cancel();
+    drop(guard);
+    Ok(())
+}
+
+async fn handle_key_event(
+    state: &mut AppState,
+    key: crossterm::event::KeyEvent,
+    net_cmd: &mpsc::Sender<NetworkCommand>,
+) -> Result<()> {
+    // 1. Phoenix toggle ALWAYS wins regardless of overlay or input buffer.
+    if state.phoenix.handle_key(&key) {
+        let active = state.phoenix.is_active();
+        state.notifications.set_silent(active);
+        if active {
+            state.overlay = OverlayView::None;
+        } else {
+            // Reload active conversation so messages received during Phoenix show immediately.
+            state.reload_current_conversation();
+        }
+        return Ok(());
+    }
+
+    // 2. While Phoenix is active, ignore chat keys; allow F10 to cycle neutral views or Ctrl+C to quit.
+    if state.phoenix.is_active() {
+        match key.code {
+            KeyCode::F(10) => state.phoenix.cycle_theme(),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.should_quit = true;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    // 3. Normal mode global shortcuts.
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('c') | KeyCode::Char('q') => {
+                state.should_quit = true;
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    match key.code {
+        KeyCode::F(1) => {
+            state.overlay = if state.overlay == OverlayView::Help {
+                OverlayView::None
+            } else {
+                OverlayView::Help
+            };
+        }
+        KeyCode::F(2) => {
+            state.show_member_panel = !state.show_member_panel;
+        }
+        KeyCode::Esc => {
+            state.overlay = OverlayView::None;
+        }
+        KeyCode::Tab => {
+            state.cycle_conversation(true);
+        }
+        KeyCode::BackTab => {
+            state.cycle_conversation(false);
+        }
+        KeyCode::PageUp => {
+            state.scroll_offset = state.scroll_offset.saturating_add(8);
+        }
+        KeyCode::PageDown => {
+            state.scroll_offset = state.scroll_offset.saturating_sub(8);
+        }
+        KeyCode::Up => {
+            state.history_prev();
+        }
+        KeyCode::Down => {
+            state.history_next();
+        }
+        KeyCode::Left => state.move_cursor_left(),
+        KeyCode::Right => state.move_cursor_right(),
+        KeyCode::Home => state.cursor_pos = 0,
+        KeyCode::End => state.cursor_pos = state.input.len(),
+        KeyCode::Backspace => state.backspace(),
+        KeyCode::Delete => state.delete_char(),
+        KeyCode::Enter => {
+            let text = state.take_input();
+            if let Err(e) = handle_submit(state, text, net_cmd).await {
+                state.push_notice("ERR", format!("Command error: {e}"));
+            }
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.insert_char(ch);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn handle_network_event(
+    state: &mut AppState,
+    event: NetworkEvent,
+    net_cmd: &mpsc::Sender<NetworkCommand>,
+) -> Result<()> {
+    match event {
+        NetworkEvent::Listening { addr } => {
+            state.listen_addr = Some(addr);
+            state.push_notice("OK", format!("Listening securely on {addr}"));
+        }
+        NetworkEvent::PeerDiscovered(disc) => {
+            if disc.installation_id == state.identity.installation_id {
+                return Ok(());
+            }
+            let already_online = state
+                .peers
+                .get(&disc.installation_id)
+                .map(|p| p.online)
+                .unwrap_or(false);
+            let is_blocked = state
+                .storage
+                .is_blocked(disc.installation_id)
+                .unwrap_or(false);
+            if already_online || is_blocked {
+                return Ok(());
+            }
+            state.discovered.insert(disc.installation_id, disc.clone());
+            // Deterministic tie-breaker so only one peer dials to avoid duplicate crossed sockets.
+            if state.identity.installation_id < disc.installation_id {
+                let _ = net_cmd
+                    .send(NetworkCommand::Connect { addr: disc.addr })
+                    .await;
+            }
+        }
+        NetworkEvent::PeerConnected(info) => {
+            let pid = info.identity.installation_id;
+            state.discovered.remove(&pid);
+            let entry = PeerEntry {
+                identity: info.identity.clone(),
+                addr: Some(info.addr),
+                online: true,
+                trust: info.trust,
+                rtt_ms: info.rtt_ms,
+                encrypted_tls: info.encrypted_tls,
+                source: "lan".to_string(),
+                typing_until: None,
+                unread: state.peers.get(&pid).map(|p| p.unread).unwrap_or(0),
+            };
+            state.peers.insert(pid, entry);
+            state.rooms.mark_host_online(pid);
+            state.push_notice(
+                "OK",
+                format!(
+                    "Connected to @{} ({}) [TLS={} trust={}]",
+                    info.identity.username,
+                    info.addr,
+                    info.encrypted_tls,
+                    info.trust.as_str()
+                ),
+            );
+            state.notifications.push(
+                "PEER",
+                format!("@{} connected on LAN", info.identity.username),
+                false,
+            );
+
+            // Flush any offline queued direct messages for this peer.
+            if info.trust != PeerTrust::Blocked {
+                if let Ok(queued) = state.storage.get_queued_direct_messages(pid) {
+                    for msg in queued {
+                        if let Ok(pkt) = seal_direct_message(
+                            &state.identity,
+                            &info.identity,
+                            msg.msg_id,
+                            &msg.content,
+                            msg.timestamp,
+                            msg.reply_to,
+                        ) {
+                            let _ = state
+                                .storage
+                                .update_message_status(msg.msg_id, "sent", Some(pid));
+                            let _ = net_cmd
+                                .send(NetworkCommand::SendPacket {
+                                    peer_id: pid,
+                                    packet: pkt,
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+        NetworkEvent::PeerPendingApproval { identity, addr } => {
+            state.pending_approvals.insert(identity.installation_id);
+            state.push_notice(
+                "WARN",
+                format!(
+                    "New peer @{} ({addr}) fp={} — verify & run /approve {}",
+                    identity.username,
+                    identity.short_fingerprint(),
+                    identity.username
+                ),
+            );
+        }
+        NetworkEvent::PeerDisconnected {
+            peer_id,
+            username,
+            reason,
+        } => {
+            if let Some(p) = state.peers.get_mut(&peer_id) {
+                p.online = false;
+            }
+            let affected_rooms = state.rooms.mark_host_offline(peer_id);
+            for rid in affected_rooms {
+                if let Some(r) = state.rooms.get_room(rid) {
+                    state.push_notice("WARN", format!("Room #{} host went offline.", r.name));
+                }
+            }
+            state.push_notice("INFO", format!("@{username} disconnected ({reason})."));
+        }
+        NetworkEvent::PeerError { target, error } => {
+            state.push_notice("ERR", format!("Connection to {target} failed: {error}"));
+        }
+        NetworkEvent::PongReceived { peer_id, rtt_ms } => {
+            if let Some(p) = state.peers.get_mut(&peer_id) {
+                p.rtt_ms = Some(rtt_ms);
+            }
+        }
+        NetworkEvent::PacketReceived { from, packet } => {
+            handle_packet(state, from, packet, net_cmd).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_packet(
+    state: &mut AppState,
+    from: Uuid,
+    packet: Packet,
+    net_cmd: &mpsc::Sender<NetworkCommand>,
+) -> Result<()> {
+    let Some(sender) = state.peers.get(&from).cloned() else {
+        return Ok(());
+    };
+    if sender.trust == PeerTrust::Blocked {
+        return Ok(());
+    }
+
+    match packet {
+        Packet::DirectMessage {
+            msg_id,
+            timestamp,
+            reply_to,
+            ciphertext_b64,
+            nonce,
+            signature,
+        } => {
+            match open_direct_message(
+                &state.identity,
+                &sender.identity,
+                msg_id,
+                timestamp,
+                reply_to,
+                &ciphertext_b64,
+                &nonce,
+                &signature,
+            ) {
+                Ok(msg) => {
+                    state.storage.save_message(&msg)?;
+                    if state.selected == SelectedConversation::DirectPeer(from)
+                        && !state.phoenix.is_active()
+                    {
+                        state.messages.push(msg);
+                    } else if let Some(p) = state.peers.get_mut(&from) {
+                        p.unread = p.unread.saturating_add(1);
+                    }
+                    state.notifications.push(
+                        "DM",
+                        format!("New encrypted message from @{}", sender.identity.username),
+                        false,
+                    );
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: from,
+                            packet: Packet::MessageAck {
+                                msg_id,
+                                status: AckStatus::Delivered,
+                                timestamp: Utc::now(),
+                            },
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    state.push_notice(
+                        "SEC",
+                        format!("Rejected invalid/unverified DM from @{}: {e}", sender.identity.username),
+                    );
+                }
+            }
+        }
+        Packet::MessageAck { msg_id, status, .. } => {
+            let s = match status {
+                AckStatus::Delivered => "delivered",
+                AckStatus::Read => "read",
+            };
+            let _ = state.storage.update_message_status(msg_id, s, Some(from));
+            if let Some(m) = state.messages.iter_mut().find(|m| m.msg_id == msg_id) {
+                m.delivery_status = s.to_string();
+            }
+        }
+        Packet::MessageEdit {
+            msg_id,
+            room_id: None,
+            timestamp,
+            ciphertext_b64,
+            nonce,
+            signature,
+        } => {
+            if let Ok(new_text) = open_direct_edit(
+                &state.identity,
+                &sender.identity,
+                msg_id,
+                timestamp,
+                &ciphertext_b64,
+                &nonce,
+                &signature,
+            ) {
+                let _ = state.storage.edit_message(msg_id, &new_text);
+                if state.selected == SelectedConversation::DirectPeer(from) {
+                    state.reload_current_conversation();
+                }
+            }
+        }
+        Packet::MessageDelete {
+            msg_id,
+            room_id,
+            timestamp,
+            signature,
+        } => {
+            if verify_delete(&sender.identity, msg_id, room_id, timestamp, &signature).is_ok() {
+                let _ = state.storage.delete_message(msg_id);
+                state.reload_current_conversation();
+            }
+        }
+        Packet::MessageReaction {
+            msg_id,
+            emoji,
+            remove,
+            ..
+        } => {
+            let _ = state.storage.toggle_reaction(
+                msg_id,
+                &emoji,
+                from,
+                &sender.identity.username,
+                remove,
+            );
+            state.reload_current_conversation();
+        }
+        Packet::Typing {
+            room_id: None,
+            is_typing,
+        } => {
+            if let Some(p) = state.peers.get_mut(&from) {
+                p.typing_until = if is_typing {
+                    Some(Instant::now() + Duration::from_secs(4))
+                } else {
+                    None
+                };
+            }
+        }
+        Packet::ProfileUpdate {
+            username,
+            status,
+            description,
+        } => {
+            if let Some(p) = state.peers.get_mut(&from) {
+                p.identity.username = username;
+                p.identity.status = status;
+                p.identity.description = description;
+            }
+        }
+        Packet::RoomInvite {
+            room_name,
+            host_id,
+            password_required,
+            ..
+        } => {
+            let pw_note = if password_required {
+                " (password required)"
+            } else {
+                ""
+            };
+            state.push_notice(
+                "INFO",
+                format!(
+                    "@{} invited you to #{room_name}{pw_note}. Join with /join {room_name} [PW]",
+                    sender.identity.username
+                ),
+            );
+            let _ = host_id;
+        }
+        Packet::RoomJoinRequest {
+            room_id,
+            room_name,
+            password,
+        } => {
+            let target_id = if room_id.is_nil() {
+                state.rooms.find_by_name(&room_name).map(|r| r.room_id)
+            } else {
+                Some(room_id)
+            };
+            if let Some(rid) = target_id {
+                if let Ok(resp) = state.rooms.accept_join_request(
+                    &state.identity,
+                    &sender.identity,
+                    rid,
+                    password.as_deref(),
+                ) {
+                    let accepted = matches!(&resp, Packet::RoomJoinResponse { accepted: true, .. });
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: from,
+                            packet: resp,
+                        })
+                        .await;
+                    if accepted {
+                        let _ = state.storage.upsert_room_member(rid, from, "member");
+                        if let Some(room) = state.rooms.get_room(rid).cloned() {
+                            let sync = Packet::RoomMemberSync {
+                                room_id: rid,
+                                members: room.members.clone(),
+                                event: format!("{} joined", sender.identity.username),
+                            };
+                            for m in &room.members {
+                                if m.peer_id != state.identity.installation_id {
+                                    let _ = net_cmd
+                                        .send(NetworkCommand::SendPacket {
+                                            peer_id: m.peer_id,
+                                            packet: sync.clone(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Packet::RoomJoinResponse {
+            room_id,
+            accepted,
+            reason,
+            room_name,
+            description,
+            host_id,
+            members,
+            encrypted_room_key_b64,
+            room_key_nonce,
+        } => {
+            if !accepted {
+                state.push_notice(
+                    "ERR",
+                    format!(
+                        "Room join declined: {}",
+                        reason.unwrap_or_else(|| "denied".into())
+                    ),
+                );
+                return Ok(());
+            }
+            if let (Some(ct), Some(nonce), Some(name), Some(hid)) =
+                (encrypted_room_key_b64, room_key_nonce, room_name, host_id)
+            {
+                match decrypt_room_key_from_peer(&state.identity, &sender.identity, room_id, &ct, &nonce)
+                {
+                    Ok(key) => {
+                        let room_state = RoomState {
+                            room_id,
+                            name: name.clone(),
+                            description: description.unwrap_or_default(),
+                            host_id: hid,
+                            is_private: false,
+                            password_hash: None,
+                            key_epoch: 1,
+                            room_key: key,
+                            members,
+                            created_at: Utc::now(),
+                            host_offline: false,
+                        };
+                        state.storage.save_room(&room_state.to_stored())?;
+                        state.rooms.insert_existing(room_state);
+                        state.select_conversation(SelectedConversation::Room(room_id));
+                        state.status_hint = format!("Joined room #{name}");
+                    }
+                    Err(e) => {
+                        state.push_notice("SEC", format!("Failed to decrypt room key: {e}"));
+                    }
+                }
+            }
+        }
+        Packet::RoomKeyRotate {
+            room_id,
+            key_epoch,
+            encrypted_room_key_b64,
+            room_key_nonce,
+        } => {
+            if let Ok(new_key) = decrypt_room_key_from_peer(
+                &state.identity,
+                &sender.identity,
+                room_id,
+                &encrypted_room_key_b64,
+                &room_key_nonce,
+            ) {
+                if let Some(room) = state.rooms.get_mut(room_id) {
+                    room.room_key = new_key;
+                    room.key_epoch = key_epoch;
+                    let _ = state.storage.save_room(&room.to_stored());
+                }
+            }
+        }
+        Packet::RoomMemberSync { room_id, members, .. } => {
+            if let Some(room) = state.rooms.get_mut(room_id) {
+                room.members = members;
+            }
+        }
+        Packet::RoomLeave { room_id } => {
+            if let Some(room) = state.rooms.get_room(room_id).cloned() {
+                if room.is_host(state.identity.installation_id) {
+                    let _ = state.rooms.remove_member_and_rotate(room_id, from);
+                    let _ = state.storage.remove_room_member(room_id, from);
+                }
+            }
+        }
+        Packet::RoomClosed { room_id, reason } => {
+            if let Some(room) = state.rooms.remove_room(room_id) {
+                state.push_notice("WARN", format!("Room #{} closed: {reason}", room.name));
+                if state.selected == SelectedConversation::Room(room_id) {
+                    state.select_conversation(SelectedConversation::SystemLog);
+                }
+            }
+        }
+        Packet::RoomMessage {
+            room_id,
+            msg_id,
+            sender_id,
+            sender_name,
+            key_epoch,
+            timestamp,
+            reply_to,
+            ciphertext_b64,
+            nonce,
+            signature,
+        } => {
+            let Some(room) = state.rooms.get_room(room_id).cloned() else {
+                return Ok(());
+            };
+            // Host relays to all other members before/while displaying.
+            if room.is_host(state.identity.installation_id) {
+                let relay = Packet::RoomMessage {
+                    room_id,
+                    msg_id,
+                    sender_id,
+                    sender_name: sender_name.clone(),
+                    key_epoch,
+                    timestamp,
+                    reply_to,
+                    ciphertext_b64: ciphertext_b64.clone(),
+                    nonce,
+                    signature: signature.clone(),
+                };
+                for m in &room.members {
+                    if m.peer_id != state.identity.installation_id && m.peer_id != from {
+                        let _ = net_cmd
+                            .send(NetworkCommand::SendPacket {
+                                peer_id: m.peer_id,
+                                packet: relay.clone(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            let origin_peer = state.peers.get(&sender_id).map(|p| &p.identity);
+            if let Ok(content) = open_room_message(
+                &room,
+                origin_peer,
+                msg_id,
+                sender_id,
+                key_epoch,
+                timestamp,
+                &ciphertext_b64,
+                &nonce,
+                &signature,
+            ) {
+                let msg = StoredMessage {
+                    msg_id,
+                    conversation_id: room_id,
+                    is_room: true,
+                    sender_id,
+                    sender_name,
+                    recipient_id: None,
+                    content,
+                    timestamp,
+                    reply_to,
+                    edited: false,
+                    deleted: false,
+                    reactions: Vec::new(),
+                    delivery_status: "received".to_string(),
+                };
+                state.storage.save_message(&msg)?;
+                if state.selected == SelectedConversation::Room(room_id)
+                    && !state.phoenix.is_active()
+                {
+                    state.messages.push(msg);
+                }
+            }
+        }
+        // --- File transfer packets (Offcord Drop) ---
+        Packet::FileOffer {
+            transfer_id,
+            file_name,
+            file_size,
+            sha256,
+            chunk_size,
+            ..
+        } => {
+            match state.transfers.register_incoming_offer(
+                transfer_id,
+                from,
+                sender.identity.username.clone(),
+                &file_name,
+                file_size,
+                sha256,
+                chunk_size,
+            ) {
+                Ok(t) => {
+                    let _ = state.storage.save_transfer(&t.to_stored());
+                    if state.config.transfer.auto_accept {
+                        if let Some(tr) = state.transfers.get_mut(transfer_id) {
+                            tr.state = TransferState::Active;
+                            let resume_offset = tr.bytes_transferred;
+                            let _ = net_cmd
+                                .send(NetworkCommand::SendPacket {
+                                    peer_id: from,
+                                    packet: Packet::FileAccept {
+                                        transfer_id,
+                                        resume_offset,
+                                    },
+                                })
+                                .await;
+                        }
+                    } else {
+                        let short = &transfer_id.to_string()[..6];
+                        state.push_notice(
+                            "INFO",
+                            format!(
+                                "Incoming drop [{short}] from @{}: {} ({} bytes). /accept {short} or /reject {short}",
+                                sender.identity.username, t.file_name, t.file_size
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: from,
+                            packet: Packet::FileReject {
+                                transfer_id,
+                                reason: e.to_string(),
+                            },
+                        })
+                        .await;
+                }
+            }
+        }
+        Packet::FileAccept {
+            transfer_id,
+            resume_offset,
+        } => {
+            if let Some(t) = state.transfers.get_mut(transfer_id) {
+                t.state = TransferState::Active;
+                t.bytes_transferred = resume_offset;
+                let _ = state.storage.save_transfer(&t.to_stored());
+            }
+            send_next_file_chunk(state, transfer_id, from, resume_offset, net_cmd).await;
+        }
+        Packet::FileAck {
+            transfer_id,
+            next_offset,
+        } => {
+            send_next_file_chunk(state, transfer_id, from, next_offset, net_cmd).await;
+        }
+        Packet::FileChunk {
+            transfer_id,
+            offset,
+            data_b64,
+        } => {
+            match state
+                .transfers
+                .write_received_chunk(transfer_id, offset, &data_b64)
+            {
+                Ok((_next_offset, Some(verified_sha))) => {
+                    if let Some(t) = state.transfers.get(transfer_id) {
+                        let _ = state.storage.save_transfer(&t.to_stored());
+                        state.push_notice(
+                            "OK",
+                            format!(
+                                "Drop complete & SHA-256 verified: {} (saved to {})",
+                                t.file_name,
+                                t.final_path.display()
+                            ),
+                        );
+                    }
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: from,
+                            packet: Packet::FileComplete {
+                                transfer_id,
+                                verified_sha256: verified_sha,
+                            },
+                        })
+                        .await;
+                }
+                Ok((next_offset, None)) => {
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: from,
+                            packet: Packet::FileAck {
+                                transfer_id,
+                                next_offset,
+                            },
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    state.push_notice("ERR", format!("File transfer error: {e}"));
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: from,
+                            packet: Packet::FileError {
+                                transfer_id,
+                                message: e.to_string(),
+                            },
+                        })
+                        .await;
+                }
+            }
+        }
+        Packet::FilePause { transfer_id } => {
+            if let Some(t) = state.transfers.get_mut(transfer_id) {
+                t.state = TransferState::Paused;
+                let _ = state.storage.save_transfer(&t.to_stored());
+            }
+        }
+        Packet::FileResume {
+            transfer_id,
+            offset,
+        } => {
+            if let Some(t) = state.transfers.get_mut(transfer_id) {
+                t.state = TransferState::Active;
+            }
+            send_next_file_chunk(state, transfer_id, from, offset, net_cmd).await;
+        }
+        Packet::FileCancel { transfer_id, reason } => {
+            if let Some(t) = state.transfers.cancel(transfer_id) {
+                let _ = state.storage.save_transfer(&t.to_stored());
+                state.push_notice("WARN", format!("Drop {} cancelled: {reason}", t.file_name));
+            }
+        }
+        Packet::FileReject { transfer_id, reason } => {
+            let file_name = if let Some(t) = state.transfers.get_mut(transfer_id) {
+                t.state = TransferState::Rejected;
+                let _ = state.storage.save_transfer(&t.to_stored());
+                Some(t.file_name.clone())
+            } else {
+                None
+            };
+            if let Some(name) = file_name {
+                state.push_notice("WARN", format!("Drop {name} rejected: {reason}"));
+            }
+        }
+        Packet::FileComplete {
+            transfer_id,
+            verified_sha256,
+        } => {
+            let outcome = if let Some(t) = state.transfers.get_mut(transfer_id) {
+                t.state = TransferState::Completed;
+                let _ = state.storage.save_transfer(&t.to_stored());
+                Some((t.file_name.clone(), t.sha256 == verified_sha256))
+            } else {
+                None
+            };
+            if let Some((name, matched)) = outcome {
+                if matched {
+                    state.push_notice(
+                        "OK",
+                        format!("Drop {name} delivered & SHA-256 verified by recipient."),
+                    );
+                } else {
+                    state.push_notice(
+                        "ERR",
+                        format!("Drop {name} SHA-256 mismatch reported by recipient!"),
+                    );
+                }
+            }
+        }
+        Packet::FileError {
+            transfer_id,
+            message,
+        } => {
+            if let Some(t) = state.transfers.get_mut(transfer_id) {
+                t.state = TransferState::Failed;
+                let _ = state.storage.save_transfer(&t.to_stored());
+            }
+            state.push_notice("ERR", format!("Transfer failed: {message}"));
+        }
+        Packet::MessageEdit {
+            room_id: Some(_), ..
+        }
+        | Packet::Typing {
+            room_id: Some(_), ..
+        } => {
+            // Room-level edits and typing indicators reserved for future host relay extension.
+        }
+        Packet::HandshakeInit { .. }
+        | Packet::HandshakeResponse { .. }
+        | Packet::HandshakeConfirm { .. }
+        | Packet::HandshakeReject { .. }
+        | Packet::Ping { .. }
+        | Packet::Pong { .. }
+        | Packet::Disconnect { .. } => {}
+    }
+    Ok(())
+}
+
+async fn send_next_file_chunk(
+    state: &mut AppState,
+    transfer_id: Uuid,
+    peer_id: Uuid,
+    offset: u64,
+    net_cmd: &mpsc::Sender<NetworkCommand>,
+) {
+    match state.transfers.read_next_chunk(transfer_id, offset) {
+        Ok(Some((off, data_b64))) => {
+            let _ = net_cmd
+                .send(NetworkCommand::SendPacket {
+                    peer_id,
+                    packet: Packet::FileChunk {
+                        transfer_id,
+                        offset: off,
+                        data_b64,
+                    },
+                })
+                .await;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            state.push_notice("ERR", format!("Chunk read failed: {e}"));
+        }
+    }
+}
+
+/// Standalone CLI `offcord drop ./file.zip --connect IP[:PORT]` sender.
+pub async fn run_cli_drop(
+    config: AppConfig,
+    data_dir: &Path,
+    passphrase: Option<&str>,
+    file_path: &Path,
+    target: &str,
+) -> Result<()> {
+    let db_path = data_dir.join("offcord.db");
+    let storage = Storage::open(&db_path, config.storage.encrypt_at_rest, passphrase)?;
+    let identity = storage.load_or_create_identity(
+        &config.profile.username,
+        &config.profile.device_name,
+    )?;
+    let addr: SocketAddr = parse_connect_addr(target, config.network.tcp_port)?;
+    let mut net_cfg = config.network.clone();
+    net_cfg.tcp_port = 0; // Ephemeral port for standalone drop sender.
+
+    let cancel = CancellationToken::new();
+    let (ev_tx, mut ev_rx) = mpsc::channel(128);
+    let mgr = NetworkManager::start(
+        identity,
+        net_cfg,
+        storage,
+        config.security.require_tls,
+        true,
+        config.security.rate_limit_per_sec,
+        config.security.max_frame_bytes,
+        ev_tx,
+        cancel.clone(),
+    )
+    .await?;
+
+    let mut transfers = crate::transfer::TransferManager::new(
+        config.transfer.download_dir.clone(),
+        config.transfer.max_file_size_bytes,
+        config.transfer.chunk_size_bytes,
+    );
+
+    println!("Offcord Drop: connecting to {addr}...");
+    mgr.connect(addr).await?;
+
+    let mut active_tid: Option<Uuid> = None;
+    let mut peer_uuid: Option<Uuid> = None;
+
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            NetworkEvent::PeerConnected(info) => {
+                let pid = info.identity.installation_id;
+                peer_uuid = Some(pid);
+                let offer =
+                    transfers.prepare_outgoing(pid, info.identity.username.clone(), file_path)?;
+                active_tid = Some(offer.transfer_id);
+                println!(
+                    "Offering '{}' ({} bytes, sha256={}) to @{}...",
+                    offer.file_name, offer.file_size, offer.sha256, info.identity.username
+                );
+                mgr.send_packet(
+                    pid,
+                    Packet::FileOffer {
+                        transfer_id: offer.transfer_id,
+                        file_name: offer.file_name,
+                        file_size: offer.file_size,
+                        sha256: offer.sha256,
+                        chunk_size: offer.chunk_size,
+                        resume_supported: true,
+                    },
+                )
+                .await?;
+            }
+            NetworkEvent::PacketReceived { from, packet } => match packet {
+                Packet::FileAccept {
+                    transfer_id,
+                    resume_offset,
+                } if Some(transfer_id) == active_tid => {
+                    if let Some(t) = transfers.get_mut(transfer_id) {
+                        t.state = TransferState::Active;
+                    }
+                    if let Some((off, data)) = transfers.read_next_chunk(transfer_id, resume_offset)? {
+                        mgr.send_packet(
+                            from,
+                            Packet::FileChunk {
+                                transfer_id,
+                                offset: off,
+                                data_b64: data,
+                            },
+                        )
+                        .await?;
+                    }
+                }
+                Packet::FileAck {
+                    transfer_id,
+                    next_offset,
+                } if Some(transfer_id) == active_tid => {
+                    if let Some(t) = transfers.get(transfer_id) {
+                        let pct = (next_offset as f64 / t.file_size.max(1) as f64 * 100.0).min(100.0);
+                        print!("\rUploading: {pct:.1}% ({next_offset}/{})", t.file_size);
+                    }
+                    if let Some((off, data)) = transfers.read_next_chunk(transfer_id, next_offset)? {
+                        mgr.send_packet(
+                            from,
+                            Packet::FileChunk {
+                                transfer_id,
+                                offset: off,
+                                data_b64: data,
+                            },
+                        )
+                        .await?;
+                    }
+                }
+                Packet::FileComplete {
+                    transfer_id,
+                    verified_sha256,
+                } if Some(transfer_id) == active_tid => {
+                    println!("\nTransfer complete! Recipient verified SHA-256: {verified_sha256}");
+                    break;
+                }
+                Packet::FileReject { reason, .. } => {
+                    println!("\nTransfer rejected: {reason}");
+                    break;
+                }
+                Packet::FileError { message, .. } => {
+                    println!("\nTransfer failed: {message}");
+                    break;
+                }
+                _ => {}
+            },
+            NetworkEvent::PeerError { target, error } => {
+                anyhow::bail!("failed to connect to {target}: {error}");
+            }
+            NetworkEvent::PeerDisconnected { reason, .. } if peer_uuid.is_some() => {
+                println!("\nPeer disconnected: {reason}");
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    info!("offcord drop finished");
+    cancel.cancel();
+    Ok(())
+}

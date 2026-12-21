@@ -1,0 +1,54 @@
+# Offcord Configuration Example
+# Place at ~/.config/offcord/config.toml (Linux XDG config directory)
+
+[profile]
+username = "Farhan"
+device_name = "thinkpad-linux"
+status = "Online"
+description = "Offline LAN workstation"
+read_receipts = false
+
+[network]
+tcp_port = 45454
+discovery_port = 45455
+# interface = "wlan0"
+enable_mdns = true
+enable_udp_fallback = true
+no_discovery = false
+heartbeat_interval_secs = 15
+peer_timeout_secs = 50
+max_connections = 64
+connect_peers = []
+auto_reconnect = true
+
+[security]
+auto_approve_peers = false
+require_tls = true
+require_e2ee = true
+rate_limit_per_sec = 30
+max_frame_bytes = 2097152 # 2 MiB
+
+[storage]
+retention_days = 0 # 0 = keep forever
+encrypt_at_rest = true
+
+[transfer]
+# download_dir = "/home/user/Downloads/Offcord"
+max_file_size_bytes = 536870912 # 512 MiB
+chunk_size_bytes = 65536        # 64 KiB
+auto_accept = false
+
+[phoenix]
+enabled = true
+default_theme = "monitor"       # monitor | file_manager | network | editor
+activation_key = "F12"
+unlock_key = "F12"
+fallback_key = "Ctrl+P"
+notifications = "silent"
+clear_terminal_on_enter = true
+show_branding = false
+
+[ui]
+unicode_icons = true
+show_member_panel = true
+bell_on_message = false

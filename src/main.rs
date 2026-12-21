@@ -1,0 +1,159 @@
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use offcord::app::{run_cli_drop, run_tui};
+use offcord::config::{default_data_dir, sanitize_username, AppConfig, APP_VERSION};
+use offcord::phoenix::PhoenixTheme;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "offcord",
+    version = APP_VERSION,
+    about = "NO INTERNET. NO CLOUD. JUST CONNECTION.\nOffline-first peer-to-peer LAN terminal communication application."
+)]
+struct Cli {
+    /// Display username (does not change cryptographic device identity)
+    #[arg(long)]
+    username: Option<String>,
+
+    /// Network interface name to bind/broadcast on (e.g. wlan0, eth0)
+    #[arg(long)]
+    interface: Option<String>,
+
+    /// TCP listen port (default: 45454)
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// UDP broadcast discovery fallback port (default: 45455)
+    #[arg(long)]
+    discovery_port: Option<u16>,
+
+    /// Disable automatic mDNS and UDP peer discovery
+    #[arg(long)]
+    no_discovery: bool,
+
+    /// Connect directly to a peer IP or IP:PORT (repeatable)
+    #[arg(long)]
+    connect: Vec<String>,
+
+    /// Launch directly into Phoenix Mode (disguised System Monitor UI)
+    #[arg(long)]
+    phoenix: bool,
+
+    /// Phoenix Mode theme: monitor, file_manager, network, editor
+    #[arg(long)]
+    theme: Option<String>,
+
+    /// Path to TOML configuration file
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Override data directory (useful for isolated local testing)
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Passphrase for Argon2id local key protection (or set OFFCORD_PASSPHRASE)
+    #[arg(long, env = "OFFCORD_PASSPHRASE")]
+    passphrase: Option<String>,
+
+    /// Auto-approve newly discovered LAN peers (default: false; use with caution)
+    #[arg(long)]
+    auto_approve: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Send a file directly to a peer over the LAN (Offcord Drop)
+    Drop {
+        /// Path to the file to send
+        file: PathBuf,
+        /// Target peer IP or IP:PORT
+        #[arg(long)]
+        connect: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let mut cfg = AppConfig::load_or_default(cli.config.as_deref())?;
+    if let Some(u) = cli.username {
+        cfg.profile.username = sanitize_username(&u);
+    }
+    if let Some(iface) = cli.interface {
+        cfg.network.interface = Some(iface);
+    }
+    if let Some(port) = cli.port {
+        cfg.network.tcp_port = port;
+    }
+    if let Some(dport) = cli.discovery_port {
+        cfg.network.discovery_port = dport;
+    }
+    if cli.no_discovery {
+        cfg.network.no_discovery = true;
+    }
+    if !cli.connect.is_empty() {
+        cfg.network.connect_peers.extend(cli.connect);
+    }
+    if cli.auto_approve {
+        cfg.security.auto_approve_peers = true;
+    }
+
+    let phoenix_theme = cli.theme.as_deref().map(PhoenixTheme::parse);
+    if let Some(t) = phoenix_theme {
+        cfg.phoenix.default_theme = t.as_str().to_string();
+    }
+    cfg.validate()?;
+
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    std::fs::create_dir_all(&data_dir)?;
+
+    // Log ONLY to a private file inside data_dir so TUI rendering is never corrupted.
+    // Message contents are never logged.
+    init_file_logging(&data_dir);
+
+    match cli.command {
+        Some(Commands::Drop { file, connect }) => {
+            run_cli_drop(cfg, &data_dir, cli.passphrase.as_deref(), &file, &connect).await
+        }
+        None => {
+            run_tui(
+                cfg,
+                &data_dir,
+                cli.passphrase.as_deref(),
+                cli.phoenix,
+                phoenix_theme,
+            )
+            .await
+        }
+    }
+}
+
+fn init_file_logging(data_dir: &std::path::Path) {
+    let log_path = data_dir.join("offcord.log");
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::sync::Mutex::new(file))
+            .with_ansi(false)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .try_init();
+    }
+}

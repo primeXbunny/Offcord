@@ -1,0 +1,747 @@
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    Frame,
+};
+
+use crate::app::state::{AppState, OverlayView, SelectedConversation};
+use crate::identity::PeerTrust;
+use crate::network::diagnostics::format_bytes;
+use crate::rooms::RoomStateBackend;
+use crate::transfer::TransferDirection;
+
+const BG: Color = Color::Rgb(16, 18, 24);
+const SIDEBAR_BG: Color = Color::Rgb(22, 25, 34);
+const PANEL_BG: Color = Color::Rgb(18, 21, 28);
+const ACCENT: Color = Color::Rgb(108, 132, 255);
+const GREEN: Color = Color::Rgb(74, 222, 128);
+const CYAN: Color = Color::Rgb(56, 189, 248);
+const AMBER: Color = Color::Rgb(251, 191, 36);
+const RED: Color = Color::Rgb(248, 113, 113);
+const TEXT: Color = Color::Rgb(226, 232, 240);
+const MUTED: Color = Color::Rgb(130, 142, 162);
+const BORDER: Color = Color::Rgb(46, 52, 70);
+
+pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)), area);
+
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Header
+            Constraint::Min(8),    // Main workspace
+            Constraint::Length(1), // Status bar
+        ])
+        .split(area);
+
+    render_header(frame, outer[0], state);
+
+    let wide_enough = area.width >= 96 && state.show_member_panel;
+    let sidebar_w = if area.width < 68 { 16 } else { 24 };
+    let cols = if wide_enough {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(sidebar_w),
+                Constraint::Min(30),
+                Constraint::Length(26),
+            ])
+            .split(outer[1])
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(sidebar_w), Constraint::Min(24)])
+            .split(outer[1])
+    };
+
+    render_sidebar(frame, cols[0], state);
+    render_center(frame, cols[1], state);
+    if wide_enough {
+        render_right_panel(frame, cols[2], state);
+    }
+
+    render_status_bar(frame, outer[2], state);
+
+    match state.overlay {
+        OverlayView::Help => render_help_overlay(frame, area),
+        OverlayView::Settings => render_settings_overlay(frame, area, state),
+        OverlayView::None => {}
+    }
+}
+
+fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let online = state.online_peer_count();
+    let lan_label = if online > 0 {
+        Span::styled(
+            format!(" LAN CONNECTED ({online}) "),
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        )
+    } else if state.listen_addr.is_some() {
+        Span::styled(" LAN LISTENING ", Style::default().fg(CYAN))
+    } else {
+        Span::styled(" STARTING ", Style::default().fg(AMBER))
+    };
+
+    let clock = chrono::Local::now().format("%H:%M:%S");
+    let header = Line::from(vec![
+        Span::styled(
+            " OFFCORD ",
+            Style::default()
+                .bg(ACCENT)
+                .fg(BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  @{}  ", state.identity.username),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        lan_label,
+        Span::styled(
+            if state.config.security.require_tls {
+                " • TLS+E2EE "
+            } else {
+                " • E2EE "
+            },
+            Style::default().fg(GREEN),
+        ),
+        Span::styled(
+            format!("  {clock} "),
+            Style::default().fg(MUTED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(header).style(Style::default().bg(SIDEBAR_BG)), area);
+}
+
+fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let mut items: Vec<ListItem> = Vec::new();
+
+    // System log
+    let sys_active = state.selected == SelectedConversation::SystemLog;
+    items.push(ListItem::new(Line::from(Span::styled(
+        "WORKSPACE",
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+    ))));
+    items.push(ListItem::new(Line::from(Span::styled(
+        if sys_active { "> • status" } else { "  • status" },
+        if sys_active {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        },
+    ))));
+
+    // Rooms / Channels
+    items.push(ListItem::new(Line::from("")));
+    items.push(ListItem::new(Line::from(Span::styled(
+        "CHANNELS",
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+    ))));
+    let rooms = state.rooms.list_rooms();
+    if rooms.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  /create room",
+            Style::default().fg(MUTED),
+        ))));
+    } else {
+        for r in rooms {
+            let active = state.selected == SelectedConversation::Room(r.room_id);
+            let marker = if r.host_offline { "!" } else { "#" };
+            let prefix = if active { ">" } else { " " };
+            let style = if active {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else if r.host_offline {
+                Style::default().fg(AMBER)
+            } else {
+                Style::default().fg(TEXT)
+            };
+            items.push(ListItem::new(Line::from(Span::styled(
+                format!("{prefix} {marker} {}", r.name),
+                style,
+            ))));
+        }
+    }
+
+    // Direct Messages
+    items.push(ListItem::new(Line::from("")));
+    items.push(ListItem::new(Line::from(Span::styled(
+        "DIRECT MSGS",
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+    ))));
+    let peers = state.sorted_peers();
+    if peers.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  scanning LAN...",
+            Style::default().fg(MUTED),
+        ))));
+    } else {
+        for p in peers {
+            let active = state.selected == SelectedConversation::DirectPeer(p.identity.installation_id);
+            let dot = if p.online {
+                Span::styled("● ", Style::default().fg(GREEN))
+            } else {
+                Span::styled("○ ", Style::default().fg(MUTED))
+            };
+            let badge = match p.trust {
+                PeerTrust::Pending => " ?",
+                PeerTrust::Blocked => " ✕",
+                PeerTrust::Verified => " ✓",
+                PeerTrust::Approved => "",
+            };
+            let unread = if p.unread > 0 {
+                format!(" ({})", p.unread)
+            } else {
+                String::new()
+            };
+            let name_style = if active {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else if p.online {
+                Style::default().fg(TEXT)
+            } else {
+                Style::default().fg(MUTED)
+            };
+            items.push(ListItem::new(Line::from(vec![
+                Span::raw(if active { ">" } else { " " }),
+                dot,
+                Span::styled(format!("@{}{badge}{unread}", p.identity.username), name_style),
+            ])));
+        }
+    }
+
+    // Discovered but not yet connected
+    if !state.discovered.is_empty() {
+        items.push(ListItem::new(Line::from("")));
+        items.push(ListItem::new(Line::from(Span::styled(
+            "DISCOVERED",
+            Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+        ))));
+        for d in state.discovered.values().take(6) {
+            items.push(ListItem::new(Line::from(Span::styled(
+                format!("  + {} ({})", d.username, d.source),
+                Style::default().fg(CYAN),
+            ))));
+        }
+    }
+
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(BORDER))
+            .style(Style::default().bg(SIDEBAR_BG))
+            .title(Span::styled(" NAV (Tab) ", Style::default().fg(MUTED))),
+    );
+    frame.render_widget(list, area);
+}
+
+fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let has_toast = state.notifications.latest().is_some();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(if has_toast {
+            vec![
+                Constraint::Min(5),
+                Constraint::Length(1),
+                Constraint::Length(3),
+            ]
+        } else {
+            vec![Constraint::Min(5), Constraint::Length(3)]
+        })
+        .split(area);
+
+    let title = match &state.selected {
+        SelectedConversation::SystemLog => {
+            format!(
+                " • status — {} ",
+                state
+                    .listen_addr
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "initializing".into())
+            )
+        }
+        SelectedConversation::DirectPeer(pid) => {
+            if let Some(p) = state.peers.get(pid) {
+                let st = if p.online { "online" } else { "offline" };
+                let tr = p.trust.as_str();
+                format!(
+                    " @{} — {st} | {tr} | fp:{} ",
+                    p.identity.username,
+                    p.identity.short_fingerprint()
+                )
+            } else {
+                " @direct ".to_string()
+            }
+        }
+        SelectedConversation::Room(rid) => {
+            if let Some(r) = state.rooms.get_room(*rid) {
+                let host_flag = if r.host_offline { " [HOST OFFLINE]" } else { "" };
+                let desc = if r.description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", r.description)
+                };
+                format!(" #{}{desc}{host_flag} ", r.name)
+            } else {
+                " #room ".to_string()
+            }
+        }
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    match &state.selected {
+        SelectedConversation::SystemLog => {
+            for n in &state.system_notices {
+                let level_color = match n.level {
+                    "OK" => GREEN,
+                    "WARN" => AMBER,
+                    "ERR" => RED,
+                    "SEC" => CYAN,
+                    _ => ACCENT,
+                };
+                let ts = n.timestamp.with_timezone(&chrono::Local).format("%H:%M:%S");
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{ts} "), Style::default().fg(MUTED)),
+                    Span::styled(
+                        format!("[{:^4}] ", n.level),
+                        Style::default().fg(level_color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(n.text.clone(), Style::default().fg(TEXT)),
+                ]));
+            }
+        }
+        SelectedConversation::DirectPeer(pid) => {
+            if state.messages.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No messages yet. Say hello — messages are end-to-end encrypted (X25519 + ChaCha20-Poly1305).",
+                    Style::default().fg(MUTED),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "Tip: if this peer is offline, messages are queued locally until they reconnect.",
+                    Style::default().fg(MUTED),
+                )));
+            } else {
+                render_message_lines(&mut lines, state);
+            }
+            if let Some(p) = state.peers.get(pid) {
+                if p.trust == PeerTrust::Pending {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "⚠ Peer pending approval. Verify fingerprint above, then run /approve {} or /block {}.",
+                            p.identity.username, p.identity.username
+                        ),
+                        Style::default().fg(AMBER),
+                    )));
+                }
+                if let Some(until) = p.typing_until {
+                    if until > std::time::Instant::now() {
+                        lines.push(Line::from(Span::styled(
+                            format!("{} is typing...", p.identity.username),
+                            Style::default().fg(CYAN),
+                        )));
+                    }
+                }
+            }
+        }
+        SelectedConversation::Room(_) => {
+            if state.messages.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "Room is quiet. Send a message or invite a peer with /invite <user>.",
+                    Style::default().fg(MUTED),
+                )));
+            } else {
+                render_message_lines(&mut lines, state);
+            }
+        }
+    }
+
+    let visible_height = chunks[0].height.saturating_sub(2) as usize;
+    let total_lines = lines.len();
+    let max_scroll = total_lines.saturating_sub(visible_height);
+    let scroll_from_bottom = state.scroll_offset.min(max_scroll);
+    let start = max_scroll.saturating_sub(scroll_from_bottom);
+    let scroll_y = start as u16;
+
+    let conv = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL_BG)),
+        )
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    frame.render_widget(conv, chunks[0]);
+
+    let composer_idx = if has_toast {
+        if let Some(toast) = state.notifications.latest() {
+            let color = if toast.is_error { RED } else { CYAN };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", toast.title),
+                        Style::default().fg(BG).bg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" {}", toast.body), Style::default().fg(TEXT)),
+                ]))
+                .style(Style::default().bg(SIDEBAR_BG)),
+                chunks[1],
+            );
+        }
+        2
+    } else {
+        1
+    };
+
+    // Composer input box
+    let placeholder = match &state.selected {
+        SelectedConversation::SystemLog => "Type /help, /connect IP, /create room, or /users...",
+        _ => "Type a message or /command (Enter to send)...",
+    };
+    let composer_line = if state.input.is_empty() {
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(placeholder, Style::default().fg(MUTED)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(&state.input, Style::default().fg(TEXT)),
+        ])
+    };
+    frame.render_widget(
+        Paragraph::new(composer_line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .style(Style::default().bg(SIDEBAR_BG)),
+        ),
+        chunks[composer_idx],
+    );
+
+    // Position terminal cursor inside composer when active.
+    let inner_x = chunks[composer_idx].x + 3;
+    let inner_y = chunks[composer_idx].y + 1;
+    let cursor_chars = state.input[..state.cursor_pos].chars().count() as u16;
+    let max_x = chunks[composer_idx].x + chunks[composer_idx].width.saturating_sub(2);
+    frame.set_cursor_position((inner_x.saturating_add(cursor_chars).min(max_x), inner_y));
+}
+
+fn render_message_lines<'a>(out: &mut Vec<Line<'a>>, state: &'a AppState) {
+    for msg in &state.messages {
+        let ts = msg.timestamp.with_timezone(&chrono::Local).format("%H:%M");
+        let short_id = &msg.msg_id.to_string()[..6];
+        let is_me = msg.sender_id == state.identity.installation_id;
+        let name_color = if is_me { CYAN } else { GREEN };
+        let tick = if is_me {
+            match msg.delivery_status.as_str() {
+                "delivered" => " ✓✓",
+                "read" => " ✓✓",
+                "sent" => " ✓",
+                "queued" => " ◷",
+                "failed" => " ✕",
+                _ => "",
+            }
+        } else {
+            ""
+        };
+        let tick_color = match msg.delivery_status.as_str() {
+            "delivered" | "read" => GREEN,
+            "queued" => AMBER,
+            "failed" => RED,
+            _ => MUTED,
+        };
+        let edited_tag = if msg.edited && !msg.deleted {
+            " (edited)"
+        } else {
+            ""
+        };
+        let content_style = if msg.deleted {
+            Style::default().fg(MUTED)
+        } else {
+            Style::default().fg(TEXT)
+        };
+
+        let mut spans = vec![
+            Span::styled(format!("{ts} "), Style::default().fg(MUTED)),
+            Span::styled(format!("[{short_id}] "), Style::default().fg(Color::Rgb(80, 90, 112))),
+            Span::styled(
+                format!("{}: ", msg.sender_name),
+                Style::default().fg(name_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(msg.content.clone(), content_style),
+            Span::styled(edited_tag, Style::default().fg(MUTED)),
+            Span::styled(tick, Style::default().fg(tick_color)),
+        ];
+        if !msg.reactions.is_empty() {
+            let rx: Vec<String> = msg.reactions.iter().map(|r| r.emoji.clone()).collect();
+            spans.push(Span::styled(
+                format!("  {}", rx.join(" ")),
+                Style::default().fg(AMBER),
+            ));
+        }
+        out.push(Line::from(spans));
+    }
+}
+
+fn render_right_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .split(area);
+
+    // Members panel
+    let mut mem_lines: Vec<Line> = vec![Line::from(vec![
+        Span::styled("● ", Style::default().fg(GREEN)),
+        Span::styled(
+            format!("{} (you)", state.identity.username),
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ),
+    ])];
+
+    match &state.selected {
+        SelectedConversation::Room(rid) => {
+            if let Some(r) = state.rooms.get_room(*rid) {
+                for m in &r.members {
+                    if m.peer_id == state.identity.installation_id {
+                        continue;
+                    }
+                    let online = state
+                        .peers
+                        .get(&m.peer_id)
+                        .map(|p| p.online)
+                        .unwrap_or(false);
+                    mem_lines.push(Line::from(vec![
+                        Span::styled(
+                            if online { "● " } else { "○ " },
+                            Style::default().fg(if online { GREEN } else { MUTED }),
+                        ),
+                        Span::styled(
+                            format!("{} [{}]", m.username, m.role),
+                            Style::default().fg(if online { TEXT } else { MUTED }),
+                        ),
+                    ]));
+                }
+            }
+        }
+        _ => {
+            for p in state.sorted_peers() {
+                let rtt = p
+                    .rtt_ms
+                    .map(|ms| format!(" {ms}ms"))
+                    .unwrap_or_default();
+                mem_lines.push(Line::from(vec![
+                    Span::styled(
+                        if p.online { "● " } else { "○ " },
+                        Style::default().fg(if p.online { GREEN } else { MUTED }),
+                    ),
+                    Span::styled(
+                        format!("{}{rtt}", p.identity.username),
+                        Style::default().fg(if p.online { TEXT } else { MUTED }),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(mem_lines)
+            .block(
+                Block::default()
+                    .title(Span::styled(" MEMBERS ", Style::default().fg(MUTED).add_modifier(Modifier::BOLD)))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(BORDER))
+                    .style(Style::default().bg(SIDEBAR_BG)),
+            )
+            .wrap(Wrap { trim: true }),
+        chunks[0],
+    );
+
+    // Transfers panel
+    let mut tx_lines: Vec<Line> = Vec::new();
+    let list = state.transfers.list();
+    if list.is_empty() {
+        tx_lines.push(Line::from(Span::styled(
+            "No active drops.",
+            Style::default().fg(MUTED),
+        )));
+        tx_lines.push(Line::from(Span::styled(
+            "Use /file <path>",
+            Style::default().fg(MUTED),
+        )));
+    } else {
+        for t in list.iter().take(6) {
+            let arrow = match t.direction {
+                TransferDirection::Send => "↑",
+                TransferDirection::Receive => "↓",
+            };
+            let pct = (t.progress_ratio() * 100.0).round() as u32;
+            let short = &t.transfer_id.to_string()[..6];
+            tx_lines.push(Line::from(vec![
+                Span::styled(format!("{arrow} [{short}] "), Style::default().fg(CYAN)),
+                Span::styled(t.file_name.clone(), Style::default().fg(TEXT)),
+            ]));
+            tx_lines.push(Line::from(Span::styled(
+                format!(
+                    "  {pct}% {} ({})",
+                    format_bytes(t.bytes_transferred),
+                    t.state.as_str()
+                ),
+                Style::default().fg(MUTED),
+            )));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(tx_lines)
+            .block(
+                Block::default()
+                    .title(Span::styled(" DROPS ", Style::default().fg(MUTED).add_modifier(Modifier::BOLD)))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(BORDER))
+                    .style(Style::default().bg(SIDEBAR_BG)),
+            )
+            .wrap(Wrap { trim: true }),
+        chunks[1],
+    );
+}
+
+fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let online = state.online_peer_count();
+    let disc = format!(
+        "mDNS:{} UDP:{}",
+        if state.mdns_active { "on" } else { "off" },
+        if state.udp_active { "on" } else { "off" }
+    );
+    let pending = if !state.pending_approvals.is_empty() {
+        format!(" | {} PENDING", state.pending_approvals.len())
+    } else {
+        String::new()
+    };
+    let bar = Line::from(vec![
+        Span::styled(
+            format!(" {online} PEERS "),
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("| LAN ONLY | ", Style::default().fg(CYAN)),
+        Span::styled("ENCRYPTED ", Style::default().fg(GREEN)),
+        Span::styled(format!("| {disc}{pending} "), Style::default().fg(MUTED)),
+        Span::styled(format!("| {}", state.status_hint), Style::default().fg(MUTED)),
+    ]);
+    frame.render_widget(Paragraph::new(bar).style(Style::default().bg(SIDEBAR_BG)), area);
+}
+
+fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
+    let popup = centered_rect(76, 80, area);
+    frame.render_widget(Clear, popup);
+    let lines = vec![
+        Line::from(Span::styled("OFFCORD COMMANDS & SHORTCUTS", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+        Line::from(""),
+        Line::from("  F12 / Ctrl+P      Toggle Phoenix Mode (System Monitor disguise)"),
+        Line::from("  Tab / Shift+Tab   Switch conversation / channel"),
+        Line::from("  PgUp / PgDn       Scroll message history"),
+        Line::from("  F1                Toggle this help overlay"),
+        Line::from("  F2                Toggle members/transfers panel"),
+        Line::from("  Ctrl+Q / Ctrl+C   Quit Offcord gracefully"),
+        Line::from(""),
+        Line::from("  /connect IP[:P]   Connect manually to a LAN peer"),
+        Line::from("  /approve USER     Approve a pending peer after verifying fingerprint"),
+        Line::from("  /block USER       Block & disconnect a peer"),
+        Line::from("  /disconnect USER  Disconnect active session"),
+        Line::from("  /users            List known, online & discovered peers"),
+        Line::from("  /msg USER TEXT    Send encrypted direct message"),
+        Line::from("  /create ROOM [PW] Create a hosted group room (optional password)"),
+        Line::from("  /join ROOM [PW]   Request to join a room"),
+        Line::from("  /invite USER      Invite a peer to the active room"),
+        Line::from("  /kick USER        Remove member & rotate room key (host only)"),
+        Line::from("  /leave            Leave the current room"),
+        Line::from("  /file PATH        Offer a file to the current DM peer"),
+        Line::from("  /accept ID        Accept incoming file transfer"),
+        Line::from("  /reject ID        Reject incoming file transfer"),
+        Line::from("  /pause ID         Pause active file transfer"),
+        Line::from("  /resume ID        Resume paused file transfer"),
+        Line::from("  /cancel ID        Cancel file transfer"),
+        Line::from("  /edit ID TEXT     Edit your message (prefix ID shown in [brackets])"),
+        Line::from("  /delete ID        Delete your message"),
+        Line::from("  /react ID EMOJI   Add reaction to message"),
+        Line::from("  /search TEXT      Search encrypted local message history"),
+        Line::from("  /network          Show live LAN interfaces & traffic diagnostics"),
+        Line::from("  /ping USER        Measure live peer RTT"),
+        Line::from("  /me               Show your device identity & fingerprint"),
+        Line::from("  /settings         Show current settings"),
+        Line::from("  /phoenix [THEME]  Enter Phoenix (monitor|file_manager|network|editor)"),
+        Line::from("  /quit             Exit Offcord"),
+        Line::from(""),
+        Line::from(Span::styled("Press Esc or F1 to close.", Style::default().fg(MUTED))),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" HELP ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ACCENT))
+                    .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
+            )
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn render_settings_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let popup = centered_rect(64, 60, area);
+    frame.render_widget(Clear, popup);
+    let lines = vec![
+        Line::from(Span::styled("OFFCORD SETTINGS", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+        Line::from(""),
+        Line::from(format!("Username:          {}", state.identity.username)),
+        Line::from(format!("Device name:       {}", state.identity.device_name)),
+        Line::from(format!("Installation ID:   {}", state.identity.installation_id)),
+        Line::from(format!("Fingerprint:       {}", state.identity.short_fingerprint())),
+        Line::from(format!("TCP Port:          {}", state.config.network.tcp_port)),
+        Line::from(format!("Discovery Port:    {}", state.config.network.discovery_port)),
+        Line::from(format!("TLS Required:      {}", state.config.security.require_tls)),
+        Line::from(format!("E2EE Enabled:      {}", state.config.security.require_e2ee)),
+        Line::from(format!("Auto-approve:      {}", state.config.security.auto_approve_peers)),
+        Line::from(format!("Encrypt at rest:   {}", state.config.storage.encrypt_at_rest)),
+        Line::from(format!("Download dir:      {}", state.config.transfer.download_dir.display())),
+        Line::from(format!("Max file size:     {}", format_bytes(state.config.transfer.max_file_size_bytes))),
+        Line::from(format!("Phoenix enabled:   {}", state.config.phoenix.enabled)),
+        Line::from(format!("Phoenix theme:     {}", state.phoenix.state.theme.as_str())),
+        Line::from(format!("Phoenix key:       {} (fallback: {})", state.config.phoenix.activation_key, state.config.phoenix.fallback_key)),
+        Line::from(""),
+        Line::from(Span::styled("Press Esc to close.", Style::default().fg(MUTED))),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(" SETTINGS ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
+        ),
+        popup,
+    );
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}

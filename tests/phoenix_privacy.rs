@@ -1,0 +1,109 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{backend::TestBackend, Terminal};
+
+use offcord::app::state::{AppState, SelectedConversation};
+use offcord::config::AppConfig;
+use offcord::identity::LocalIdentity;
+use offcord::phoenix::PhoenixTheme;
+use offcord::storage::{Storage, StoredMessage};
+use offcord::ui::render_app;
+
+fn buffer_text(term: &Terminal<TestBackend>) -> String {
+    let buf = term.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn phoenix_hides_all_chat_secrets_and_restores_normal_mode() {
+    let cfg = AppConfig::default();
+    let storage = Storage::open_in_memory().unwrap();
+    let id = LocalIdentity::generate("Farhan".into(), "laptop".into());
+    let mut state = AppState::new(cfg, id.clone(), storage.clone());
+
+    let peer_id = uuid::Uuid::new_v4();
+    let secret_text = "ULTRA_SECRET_PHOENIX_TEST_MESSAGE_991";
+    let msg = StoredMessage {
+        msg_id: uuid::Uuid::new_v4(),
+        conversation_id: peer_id,
+        is_room: false,
+        sender_id: peer_id,
+        sender_name: "SecretSenderAlice".into(),
+        recipient_id: Some(id.installation_id),
+        content: secret_text.into(),
+        timestamp: chrono::Utc::now(),
+        reply_to: None,
+        edited: false,
+        deleted: false,
+        reactions: Vec::new(),
+        delivery_status: "received".into(),
+    };
+    storage.save_message(&msg).unwrap();
+    state.select_conversation(SelectedConversation::DirectPeer(peer_id));
+    state.notifications.push("DM", "Secret notification preview", false);
+
+    let backend = TestBackend::new(100, 30);
+    let mut term = Terminal::new(backend).unwrap();
+
+    // Normal mode renders Offcord branding & message text.
+    term.draw(|f| render_app(f, &state)).unwrap();
+    let normal_screen = buffer_text(&term);
+    assert!(normal_screen.contains("OFFCORD"));
+    assert!(normal_screen.contains(secret_text));
+
+    // Toggle Phoenix via F12.
+    let f12 = KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE);
+    assert!(state.phoenix.handle_key(&f12));
+    state.notifications.set_silent(true);
+    assert!(state.phoenix.is_active());
+    assert!(state.notifications.latest().is_none());
+
+    // Render all 4 Phoenix themes and verify ZERO leakage of chat data or branding.
+    for theme in [
+        PhoenixTheme::Monitor,
+        PhoenixTheme::FileManager,
+        PhoenixTheme::Network,
+        PhoenixTheme::Editor,
+    ] {
+        state.phoenix.set_theme(theme);
+        term.draw(|f| render_app(f, &state)).unwrap();
+        let screen = buffer_text(&term);
+        assert!(!screen.contains("OFFCORD"), "branding leaked in {:?}", theme);
+        assert!(!screen.contains("Offcord"), "branding leaked in {:?}", theme);
+        assert!(!screen.contains(secret_text), "message leaked in {:?}", theme);
+        assert!(!screen.contains("SecretSenderAlice"), "sender leaked in {:?}", theme);
+        assert!(!screen.contains("Secret notification preview"), "toast leaked in {:?}", theme);
+    }
+
+    // Toggle back to Normal mode via F12 and verify previous conversation is restored.
+    assert!(state.phoenix.handle_key(&f12));
+    state.notifications.set_silent(false);
+    assert!(!state.phoenix.is_active());
+    assert_eq!(state.selected, SelectedConversation::DirectPeer(peer_id));
+
+    term.draw(|f| render_app(f, &state)).unwrap();
+    let restored_screen = buffer_text(&term);
+    assert!(restored_screen.contains("OFFCORD"));
+    assert!(restored_screen.contains(secret_text));
+}
+
+#[test]
+fn phoenix_renders_cleanly_on_small_terminal_resize() {
+    let cfg = AppConfig::default();
+    let storage = Storage::open_in_memory().unwrap();
+    let id = LocalIdentity::generate("User".into(), "host".into());
+    let mut state = AppState::new(cfg, id, storage);
+    state.phoenix.enter(Some(PhoenixTheme::Monitor));
+
+    for (w, h) in [(60, 20), (120, 40), (80, 24)] {
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_app(f, &state)).unwrap();
+    }
+}

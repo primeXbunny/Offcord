@@ -1,0 +1,369 @@
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use crate::config::AppConfig;
+use crate::identity::{LocalIdentity, PeerIdentity, PeerTrust};
+use crate::network::{DiscoveredPeer, NetworkDiagnostics};
+use crate::notifications::NotificationManager;
+use crate::phoenix::PhoenixController;
+use crate::rooms::{RoomManager, RoomStateBackend};
+use crate::storage::{Storage, StoredMessage};
+use crate::transfer::TransferManager;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectedConversation {
+    SystemLog,
+    DirectPeer(Uuid),
+    Room(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayView {
+    None,
+    Help,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerEntry {
+    pub identity: PeerIdentity,
+    pub addr: Option<SocketAddr>,
+    pub online: bool,
+    pub trust: PeerTrust,
+    pub rtt_ms: Option<u64>,
+    pub encrypted_tls: bool,
+    pub source: String, // "mdns", "udp", "manual", "saved"
+    pub typing_until: Option<Instant>,
+    pub unread: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemNotice {
+    pub timestamp: DateTime<Utc>,
+    pub level: &'static str, // "INFO", "OK", "WARN", "ERR", "SEC"
+    pub text: String,
+}
+
+pub struct AppState {
+    pub config: AppConfig,
+    pub identity: LocalIdentity,
+    pub storage: Storage,
+    pub rooms: RoomManager,
+    pub transfers: TransferManager,
+    pub notifications: NotificationManager,
+    pub phoenix: PhoenixController,
+
+    pub listen_addr: Option<SocketAddr>,
+    pub mdns_active: bool,
+    pub udp_active: bool,
+    pub diagnostics: Option<NetworkDiagnostics>,
+
+    pub peers: HashMap<Uuid, PeerEntry>,
+    pub discovered: HashMap<Uuid, DiscoveredPeer>,
+    pub pending_approvals: HashSet<Uuid>,
+
+    pub selected: SelectedConversation,
+    pub messages: Vec<StoredMessage>,
+    pub system_notices: Vec<SystemNotice>,
+
+    pub input: String,
+    pub cursor_pos: usize,
+    pub input_history: Vec<String>,
+    pub history_idx: Option<usize>,
+    pub scroll_offset: usize,
+    pub show_member_panel: bool,
+    pub overlay: OverlayView,
+    pub should_quit: bool,
+    pub status_hint: String,
+}
+
+impl AppState {
+    pub fn new(config: AppConfig, identity: LocalIdentity, storage: Storage) -> Self {
+        let mut rooms = RoomManager::new();
+        if let Ok(saved_rooms) = storage.list_rooms() {
+            for r in saved_rooms {
+                if let Some(key) = r.room_key {
+                    rooms.insert_existing(crate::rooms::RoomState {
+                        room_id: r.room_id,
+                        name: r.name,
+                        description: r.description,
+                        host_id: r.host_id,
+                        is_private: r.is_private,
+                        password_hash: r.password_hash,
+                        key_epoch: r.key_epoch,
+                        room_key: key,
+                        members: Vec::new(),
+                        created_at: r.created_at,
+                        host_offline: r.host_id != identity.installation_id,
+                    });
+                }
+            }
+        }
+
+        let mut peers = HashMap::new();
+        if let Ok(saved_peers) = storage.list_peers() {
+            for sp in saved_peers {
+                let addr = sp.last_addr.and_then(|s| s.parse().ok());
+                peers.insert(
+                    sp.identity.installation_id,
+                    PeerEntry {
+                        identity: sp.identity,
+                        addr,
+                        online: false,
+                        trust: sp.trust,
+                        rtt_ms: None,
+                        encrypted_tls: false,
+                        source: "saved".to_string(),
+                        typing_until: None,
+                        unread: 0,
+                    },
+                );
+            }
+        }
+
+        let transfers = TransferManager::new(
+            config.transfer.download_dir.clone(),
+            config.transfer.max_file_size_bytes,
+            config.transfer.chunk_size_bytes,
+        );
+        let phoenix = PhoenixController::from_config(&config.phoenix);
+        let show_member_panel = config.ui.show_member_panel;
+
+        let mut state = Self {
+            config,
+            identity,
+            storage,
+            rooms,
+            transfers,
+            notifications: NotificationManager::new(),
+            phoenix,
+            listen_addr: None,
+            mdns_active: false,
+            udp_active: false,
+            diagnostics: None,
+            peers,
+            discovered: HashMap::new(),
+            pending_approvals: HashSet::new(),
+            selected: SelectedConversation::SystemLog,
+            messages: Vec::new(),
+            system_notices: Vec::new(),
+            input: String::new(),
+            cursor_pos: 0,
+            input_history: Vec::new(),
+            history_idx: None,
+            scroll_offset: 0,
+            show_member_panel,
+            overlay: OverlayView::None,
+            should_quit: false,
+            status_hint: "Type /help for commands • F12: Phoenix Mode".to_string(),
+        };
+
+        state.push_notice(
+            "INFO",
+            "Offcord initialized. NO INTERNET. NO CLOUD. JUST CONNECTION.",
+        );
+        state.push_notice(
+            "SEC",
+            format!("Device ID: {} | Fingerprint: {}", state.identity.installation_id, state.identity.short_fingerprint()),
+        );
+        state
+    }
+
+    pub fn push_notice(&mut self, level: &'static str, text: impl Into<String>) {
+        let text = text.into();
+        self.system_notices.push(SystemNotice {
+            timestamp: Utc::now(),
+            level,
+            text,
+        });
+        if self.system_notices.len() > 300 {
+            self.system_notices.remove(0);
+        }
+    }
+
+    pub fn select_conversation(&mut self, conv: SelectedConversation) {
+        self.selected = conv.clone();
+        self.scroll_offset = 0;
+        match conv {
+            SelectedConversation::DirectPeer(pid) => {
+                if let Some(p) = self.peers.get_mut(&pid) {
+                    p.unread = 0;
+                }
+                self.messages = self
+                    .storage
+                    .get_conversation_messages(pid, 200)
+                    .unwrap_or_default();
+            }
+            SelectedConversation::Room(rid) => {
+                self.messages = self
+                    .storage
+                    .get_conversation_messages(rid, 200)
+                    .unwrap_or_default();
+            }
+            SelectedConversation::SystemLog => {
+                self.messages.clear();
+            }
+        }
+    }
+
+    pub fn reload_current_conversation(&mut self) {
+        let current = self.selected.clone();
+        self.select_conversation(current);
+    }
+
+    pub fn online_peer_count(&self) -> usize {
+        self.peers.values().filter(|p| p.online).count()
+    }
+
+    pub fn sorted_peers(&self) -> Vec<&PeerEntry> {
+        let mut list: Vec<&PeerEntry> = self.peers.values().collect();
+        list.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.identity.username.to_lowercase().cmp(&b.identity.username.to_lowercase()))
+        });
+        list
+    }
+
+    pub fn find_peer_by_query(&self, query: &str) -> Option<&PeerEntry> {
+        let q = query.trim().trim_start_matches('@').to_lowercase();
+        if let Ok(uuid) = Uuid::parse_str(&q) {
+            return self.peers.get(&uuid);
+        }
+        self.peers
+            .values()
+            .find(|p| p.identity.username.to_lowercase() == q)
+            .or_else(|| {
+                self.peers.values().find(|p| {
+                    p.identity.username.to_lowercase().starts_with(&q)
+                        || p.identity.installation_id.to_string().starts_with(&q)
+                })
+            })
+    }
+
+    pub fn cycle_conversation(&mut self, forward: bool) {
+        let mut items = vec![SelectedConversation::SystemLog];
+        for r in self.rooms.list_rooms() {
+            items.push(SelectedConversation::Room(r.room_id));
+        }
+        for p in self.sorted_peers() {
+            items.push(SelectedConversation::DirectPeer(p.identity.installation_id));
+        }
+        if items.len() <= 1 {
+            return;
+        }
+        let pos = items.iter().position(|i| i == &self.selected).unwrap_or(0);
+        let next = if forward {
+            (pos + 1) % items.len()
+        } else {
+            (pos + items.len() - 1) % items.len()
+        };
+        self.select_conversation(items[next].clone());
+    }
+
+    pub fn find_message_by_short_id(&self, short: &str) -> Option<&StoredMessage> {
+        let needle = short.trim().to_lowercase();
+        if let Ok(full) = Uuid::parse_str(&needle) {
+            return self.messages.iter().find(|m| m.msg_id == full);
+        }
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.msg_id.to_string().starts_with(&needle))
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if self.input.len() >= 4096 {
+            return;
+        }
+        self.input.insert(self.cursor_pos, ch);
+        self.cursor_pos += ch.len_utf8();
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor_pos == 0 {
+            return;
+        }
+        let prev = self.input[..self.cursor_pos]
+            .char_indices()
+            .last()
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        self.input.remove(prev);
+        self.cursor_pos = prev;
+    }
+
+    pub fn delete_char(&mut self) {
+        if self.cursor_pos >= self.input.len() {
+            return;
+        }
+        self.input.remove(self.cursor_pos);
+    }
+
+    pub fn move_cursor_left(&mut self) {
+        if self.cursor_pos == 0 {
+            return;
+        }
+        self.cursor_pos = self.input[..self.cursor_pos]
+            .char_indices()
+            .last()
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+    }
+
+    pub fn move_cursor_right(&mut self) {
+        if self.cursor_pos >= self.input.len() {
+            return;
+        }
+        if let Some(ch) = self.input[self.cursor_pos..].chars().next() {
+            self.cursor_pos += ch.len_utf8();
+        }
+    }
+
+    pub fn take_input(&mut self) -> String {
+        let text = std::mem::take(&mut self.input);
+        self.cursor_pos = 0;
+        self.history_idx = None;
+        if !text.trim().is_empty() {
+            self.input_history.push(text.clone());
+            if self.input_history.len() > 100 {
+                self.input_history.remove(0);
+            }
+        }
+        text
+    }
+
+    pub fn history_prev(&mut self) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        let idx = match self.history_idx {
+            None => self.input_history.len() - 1,
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.history_idx = Some(idx);
+        self.input = self.input_history[idx].clone();
+        self.cursor_pos = self.input.len();
+    }
+
+    pub fn history_next(&mut self) {
+        let Some(idx) = self.history_idx else {
+            return;
+        };
+        if idx + 1 >= self.input_history.len() {
+            self.history_idx = None;
+            self.input.clear();
+            self.cursor_pos = 0;
+        } else {
+            let next = idx + 1;
+            self.history_idx = Some(next);
+            self.input = self.input_history[next].clone();
+            self.cursor_pos = self.input.len();
+        }
+    }
+}
