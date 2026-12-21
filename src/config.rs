@@ -22,6 +22,7 @@ pub struct AppConfig {
     pub transfer: TransferConfig,
     pub phoenix: PhoenixConfig,
     pub ui: UiConfig,
+    pub update: UpdateConfig,
 }
 
 impl Default for AppConfig {
@@ -49,7 +50,7 @@ impl Default for AppConfig {
                 auto_reconnect: true,
             },
             security: SecurityConfig {
-                auto_approve_peers: false,
+                auto_approve_peers: true,
                 require_tls: true,
                 require_e2ee: true,
                 rate_limit_per_sec: 30,
@@ -71,6 +72,7 @@ impl Default for AppConfig {
                 show_member_panel: true,
                 bell_on_message: false,
             },
+            update: UpdateConfig::default(),
         }
     }
 }
@@ -144,7 +146,7 @@ pub struct SecurityConfig {
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
-            auto_approve_peers: false,
+            auto_approve_peers: true,
             require_tls: true,
             require_e2ee: true,
             rate_limit_per_sec: 30,
@@ -223,6 +225,24 @@ pub struct UiConfig {
     pub unicode_icons: bool,
     pub show_member_panel: bool,
     pub bell_on_message: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Automatically fetch, fast-forward pull, and rebuild when GitHub has new commits.
+    pub auto_update: bool,
+    /// Minutes between background GitHub update checks (minimum 5).
+    pub check_interval_mins: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_update: true,
+            check_interval_mins: 30,
+        }
+    }
 }
 
 impl Default for UiConfig {
@@ -365,7 +385,7 @@ mod tests {
         assert_eq!(cfg.phoenix.activation_key, "F12");
         assert_eq!(cfg.phoenix.default_theme, "monitor");
         assert!(!cfg.phoenix.show_branding);
-        assert!(!cfg.security.auto_approve_peers);
+        assert!(cfg.security.auto_approve_peers);
     }
 
     #[test]

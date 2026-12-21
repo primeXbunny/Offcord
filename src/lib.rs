@@ -11,3 +11,4 @@ pub mod security;
 pub mod storage;
 pub mod transfer;
 pub mod ui;
+pub mod updater;

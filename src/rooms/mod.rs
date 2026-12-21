@@ -13,6 +13,12 @@ use crate::security::{
 };
 use crate::storage::StoredRoom;
 
+/// Built-in global LAN channel joined automatically by every non-blocked peer.
+/// Uses pairwise E2EE (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519) per
+/// connected peer so there is no host single-point-of-failure and no shared key.
+pub const GLOBAL_ROOM_ID: Uuid = Uuid::from_u128(0x0ffc_04d0_0000_4000_8000_0000_0000_0001);
+pub const GLOBAL_ROOM_NAME: &str = "global";
+
 /// Storage/replication boundary trait designed so a future distributed CRDT/gossip
 /// room engine can drop in without rewriting the messaging or UI layers.
 pub trait RoomStateBackend {
@@ -99,6 +105,23 @@ impl RoomManager {
         self.rooms
             .values()
             .find(|r| r.name.to_lowercase() == needle)
+    }
+
+    /// Find a room hosted by `host_id` whose Argon2id secret code hash matches `secret_code`.
+    pub fn find_hosted_by_secret_code(&self, host_id: Uuid, secret_code: &str) -> Option<Uuid> {
+        if secret_code.is_empty() {
+            return None;
+        }
+        self.rooms
+            .values()
+            .find(|r| {
+                r.host_id == host_id
+                    && r.password_hash
+                        .as_deref()
+                        .map(|h| verify_password_argon2(secret_code, h))
+                        .unwrap_or(false)
+            })
+            .map(|r| r.room_id)
     }
 
     pub fn remove_room(&mut self, room_id: Uuid) -> Option<RoomState> {
@@ -337,9 +360,157 @@ fn room_aad(room_id: Uuid, msg_id: Uuid, epoch: u32) -> Vec<u8> {
     aad
 }
 
+/// Encrypt and sign a `#global` message pairwise for a specific connected peer.
+pub fn seal_global_message(
+    local: &LocalIdentity,
+    recipient: &PeerIdentity,
+    msg_id: Uuid,
+    plaintext: &str,
+    timestamp: DateTime<Utc>,
+    reply_to: Option<Uuid>,
+) -> Result<Packet> {
+    let pairwise = derive_pairwise_key(
+        &local.x25519_secret(),
+        &local.x25519_public_bytes(),
+        &recipient.x25519_public,
+    )?;
+    let aad = global_aad(msg_id, local.installation_id, recipient.installation_id);
+    let (ciphertext_b64, nonce) = aead_encrypt(&pairwise, plaintext.as_bytes(), &aad)?;
+    let signature = sign_room_message(
+        &local.signing_key,
+        GLOBAL_ROOM_ID,
+        msg_id,
+        local.installation_id,
+        1,
+        timestamp,
+        &nonce,
+        &ciphertext_b64,
+    );
+    Ok(Packet::RoomMessage {
+        room_id: GLOBAL_ROOM_ID,
+        msg_id,
+        sender_id: local.installation_id,
+        sender_name: local.username.clone(),
+        key_epoch: 1,
+        timestamp,
+        reply_to,
+        ciphertext_b64,
+        nonce,
+        signature,
+    })
+}
+
+/// Verify and decrypt an incoming `#global` message from a connected peer.
+#[allow(clippy::too_many_arguments)]
+pub fn open_global_message(
+    local: &LocalIdentity,
+    sender: &PeerIdentity,
+    msg_id: Uuid,
+    sender_id: Uuid,
+    key_epoch: u32,
+    timestamp: DateTime<Utc>,
+    ciphertext_b64: &str,
+    nonce: &[u8; 12],
+    signature: &[u8],
+) -> Result<String> {
+    if sender.installation_id != sender_id {
+        bail!("sender ID mismatch on global message");
+    }
+    let vk = sender.verifying_key()?;
+    verify_room_message(
+        &vk,
+        GLOBAL_ROOM_ID,
+        msg_id,
+        sender_id,
+        key_epoch,
+        timestamp,
+        nonce,
+        ciphertext_b64,
+        signature,
+    )?;
+    let pairwise = derive_pairwise_key(
+        &local.x25519_secret(),
+        &local.x25519_public_bytes(),
+        &sender.x25519_public,
+    )?;
+    let aad = global_aad(msg_id, sender.installation_id, local.installation_id);
+    let pt = aead_decrypt(&pairwise, ciphertext_b64, nonce, &aad)?;
+    String::from_utf8(pt).context("invalid UTF-8 in global message")
+}
+
+fn global_aad(msg_id: Uuid, sender_id: Uuid, recipient_id: Uuid) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(64);
+    aad.extend_from_slice(GLOBAL_ROOM_ID.as_bytes());
+    aad.extend_from_slice(msg_id.as_bytes());
+    aad.extend_from_slice(sender_id.as_bytes());
+    aad.extend_from_slice(recipient_id.as_bytes());
+    aad
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_message_seal_and_open_e2ee() {
+        let alice = LocalIdentity::generate("Alice".into(), "host-a".into());
+        let bob = LocalIdentity::generate("Bob".into(), "host-b".into());
+        let eve = LocalIdentity::generate("Eve".into(), "host-e".into());
+        let msg_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let pkt = seal_global_message(
+            &alice,
+            &bob.to_public(),
+            msg_id,
+            "Hello global LAN chat!",
+            now,
+            None,
+        )
+        .unwrap();
+
+        let Packet::RoomMessage {
+            room_id,
+            sender_id,
+            key_epoch,
+            ciphertext_b64,
+            nonce,
+            signature,
+            ..
+        } = pkt
+        else {
+            panic!("expected RoomMessage");
+        };
+        assert_eq!(room_id, GLOBAL_ROOM_ID);
+
+        let opened = open_global_message(
+            &bob,
+            &alice.to_public(),
+            msg_id,
+            sender_id,
+            key_epoch,
+            now,
+            &ciphertext_b64,
+            &nonce,
+            &signature,
+        )
+        .unwrap();
+        assert_eq!(opened, "Hello global LAN chat!");
+
+        // Eve cannot decrypt Bob's copy of the global message.
+        assert!(open_global_message(
+            &eve,
+            &alice.to_public(),
+            msg_id,
+            sender_id,
+            key_epoch,
+            now,
+            &ciphertext_b64,
+            &nonce,
+            &signature,
+        )
+        .is_err());
+    }
 
     #[test]
     fn room_lifecycle_password_and_key_rotation() {
@@ -372,6 +543,20 @@ mod tests {
         };
         let bob_room_key = decrypt_room_key_from_peer(&bob, &host.to_public(), room.room_id, &ct, &n).unwrap();
         assert_eq!(bob_room_key, room.room_key);
+
+        // Lookup hosted room by secret code.
+        assert_eq!(
+            mgr.find_hosted_by_secret_code(host.installation_id, "pw123"),
+            Some(room.room_id)
+        );
+        assert_eq!(
+            mgr.find_hosted_by_secret_code(host.installation_id, "wrong-code"),
+            None
+        );
+        assert_eq!(
+            mgr.find_hosted_by_secret_code(bob.installation_id, "pw123"),
+            None
+        );
 
         // Rotate key on member removal.
         let old_key = room.room_key;

@@ -42,12 +42,8 @@ Packaging targets planned for release pipelines: Cargo crate, AUR PKGBUILD, `.de
    ```text
    /connect <COMPUTER_A_IP>:45454
    ```
-6. Verify fingerprints out-of-band, then approve on both sides:
-   ```text
-   /approve Bob    # on Alice
-   /approve Alice  # on Bob
-   ```
-7. Send messages in the DM view, create a room with `/create lab`, invite with `/invite Bob`, and test file drops with `/file ./sample.zip` (`/accept <ID>` on recipient).
+6. Both peers are automatically approved and dropped directly into `#global` chat — no `/approve` step required. (Blocked peers remain rejected, and Ed25519 key-pinning stays enforced.)
+7. Start chatting right away in `#global`, switch to a DM with `Tab`, create a custom room with `/create lab` (`/invite Bob`), and test file drops with `/file ./sample.zip` (`/accept <ID>` on recipient).
 8. Press `F12` on one machine to enter Phoenix Mode (`SYSMON`), send a message and continue a file transfer from the other machine, then press `F12` again to confirm uninterrupted reception and restored conversation view.
 
 ## Testing Two Isolated Instances on One Machine

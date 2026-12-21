@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use offcord::app::{run_cli_drop, run_tui};
 use offcord::config::{default_data_dir, sanitize_username, AppConfig, APP_VERSION};
 use offcord::phoenix::PhoenixTheme;
+use offcord::updater::{check_and_update, UpdateOutcome};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -58,9 +59,9 @@ struct Cli {
     #[arg(long, env = "OFFCORD_PASSPHRASE")]
     passphrase: Option<String>,
 
-    /// Auto-approve newly discovered LAN peers (default: false; use with caution)
+    /// Disable automatic GitHub update checks on startup
     #[arg(long)]
-    auto_approve: bool,
+    no_update: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -76,6 +77,8 @@ enum Commands {
         #[arg(long)]
         connect: String,
     },
+    /// Check GitHub and update/rebuild Offcord immediately
+    Update,
 }
 
 #[tokio::main]
@@ -101,8 +104,8 @@ async fn main() -> Result<()> {
     if !cli.connect.is_empty() {
         cfg.network.connect_peers.extend(cli.connect);
     }
-    if cli.auto_approve {
-        cfg.security.auto_approve_peers = true;
+    if cli.no_update {
+        cfg.update.auto_update = false;
     }
 
     let phoenix_theme = cli.theme.as_deref().map(PhoenixTheme::parse);
@@ -121,6 +124,34 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Commands::Drop { file, connect }) => {
             run_cli_drop(cfg, &data_dir, cli.passphrase.as_deref(), &file, &connect).await
+        }
+        Some(Commands::Update) => {
+            println!("Checking GitHub for Offcord updates...");
+            match check_and_update(None).await {
+                UpdateOutcome::UpToDate { commit } => {
+                    println!("Offcord is already up to date ({commit}).");
+                }
+                UpdateOutcome::Updated {
+                    old_commit,
+                    new_commit,
+                    commits,
+                    rebuilt_path,
+                } => {
+                    let path_note = rebuilt_path
+                        .map(|p| format!(" ({})", p.display()))
+                        .unwrap_or_default();
+                    println!(
+                        "Updated Offcord: {old_commit} → {new_commit} ({commits} new commit(s)) and rebuilt{path_note}."
+                    );
+                }
+                UpdateOutcome::Skipped { reason } => {
+                    println!("Update skipped: {reason}");
+                }
+                UpdateOutcome::Failed { error } => {
+                    anyhow::bail!("update failed: {error}");
+                }
+            }
+            Ok(())
         }
         None => {
             run_tui(

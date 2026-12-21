@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::app::commands::{handle_submit, parse_connect_addr};
+use crate::app::commands::{create_room_with_code, handle_submit, parse_connect_addr};
 use crate::app::state::{AppState, OverlayView, PeerEntry, SelectedConversation};
 use crate::config::{AppConfig, DEFAULT_TCP_PORT};
 use crate::identity::PeerTrust;
@@ -22,10 +22,14 @@ use crate::network::{
 };
 use crate::phoenix::PhoenixTheme;
 use crate::protocol::{AckStatus, Packet};
-use crate::rooms::{decrypt_room_key_from_peer, open_room_message, RoomState, RoomStateBackend};
+use crate::rooms::{
+    decrypt_room_key_from_peer, open_global_message, open_room_message, RoomState, RoomStateBackend,
+    GLOBAL_ROOM_ID,
+};
 use crate::storage::{Storage, StoredMessage};
 use crate::transfer::TransferState;
 use crate::ui::{render_app, TerminalGuard};
+use crate::updater::{check_and_update, UpdateOutcome};
 
 pub async fn run_tui(
     config: AppConfig,
@@ -59,7 +63,6 @@ pub async fn run_tui(
         config.network.clone(),
         storage.clone(),
         config.security.require_tls,
-        config.security.auto_approve_peers,
         config.security.rate_limit_per_sec,
         config.security.max_frame_bytes,
         net_event_tx.clone(),
@@ -123,9 +126,43 @@ pub async fn run_tui(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_metrics_refresh = Instant::now();
 
+    let (update_tx, mut update_rx) = mpsc::channel::<(bool, UpdateOutcome)>(8);
+    if config.update.auto_update {
+        let tx = update_tx.clone();
+        let bg_cancel = cancel.clone();
+        let interval = Duration::from_secs(config.update.check_interval_mins.max(5) * 60);
+        tokio::spawn(async move {
+            // Brief delay so startup & LAN discovery are never slowed down.
+            tokio::select! {
+                _ = bg_cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
+            loop {
+                let outcome = check_and_update(None).await;
+                let updated = matches!(outcome, UpdateOutcome::Updated { .. });
+                let _ = tx.send((false, outcome)).await;
+                if updated {
+                    break;
+                }
+                tokio::select! {
+                    _ = bg_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            }
+        });
+    }
+
     loop {
         if state.phoenix.take_clear_request() {
             let _ = guard.clear_screen();
+        }
+        if state.request_manual_update {
+            state.request_manual_update = false;
+            let tx = update_tx.clone();
+            tokio::spawn(async move {
+                let outcome = check_and_update(None).await;
+                let _ = tx.send((true, outcome)).await;
+            });
         }
         state.diagnostics = Some(net_mgr.counters.snapshot());
         guard.terminal.draw(|f| render_app(f, &state))?;
@@ -152,6 +189,9 @@ pub async fn run_tui(
             Some(net_evt) = net_event_rx.recv() => {
                 handle_network_event(&mut state, net_evt, &net_cmd).await?;
             }
+            Some((manual, outcome)) = update_rx.recv() => {
+                handle_update_outcome(&mut state, manual, outcome);
+            }
             _ = tick.tick() => {
                 if state.phoenix.is_active() && last_metrics_refresh.elapsed() >= Duration::from_secs(1) {
                     state.phoenix.tick_metrics();
@@ -167,6 +207,42 @@ pub async fn run_tui(
     cancel.cancel();
     drop(guard);
     Ok(())
+}
+
+fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutcome) {
+    match outcome {
+        UpdateOutcome::Updated {
+            old_commit,
+            new_commit,
+            commits,
+            ..
+        } => {
+            let msg = format!(
+                "Updated Offcord ({old_commit} → {new_commit}, {commits} commit(s)) & rebuilt. Restart to use new version."
+            );
+            state.push_notice("OK", msg.clone());
+            state.status_hint = format!("Updated to {new_commit} — restart Offcord to apply");
+            state.notifications.push("UPDATE", msg, false);
+        }
+        UpdateOutcome::UpToDate { commit } => {
+            if manual {
+                state.push_notice("OK", format!("Offcord is up to date ({commit})."));
+                state.status_hint = format!("Up to date ({commit})");
+            }
+        }
+        UpdateOutcome::Skipped { reason } => {
+            if manual {
+                state.push_notice("INFO", format!("Update skipped: {reason}"));
+                state.status_hint = format!("Update skipped: {reason}");
+            }
+        }
+        UpdateOutcome::Failed { error } => {
+            if manual {
+                state.push_notice("ERR", format!("Update failed: {error}"));
+                state.status_hint = "Update check failed (see • status)".to_string();
+            }
+        }
+    }
 }
 
 async fn handle_key_event(
@@ -223,11 +299,18 @@ async fn handle_key_event(
         }
         KeyCode::Esc => {
             state.overlay = OverlayView::None;
+            if let Some(name) = state.pending_room_create.take() {
+                state.input.clear();
+                state.cursor_pos = 0;
+                state.status_hint = format!("Cancelled creating #{name}");
+            }
         }
         KeyCode::Tab => {
+            send_typing_signal(state, false, net_cmd).await;
             state.cycle_conversation(true);
         }
         KeyCode::BackTab => {
+            send_typing_signal(state, false, net_cmd).await;
             state.cycle_conversation(false);
         }
         KeyCode::PageUp => {
@@ -246,9 +329,36 @@ async fn handle_key_event(
         KeyCode::Right => state.move_cursor_right(),
         KeyCode::Home => state.cursor_pos = 0,
         KeyCode::End => state.cursor_pos = state.input.len(),
-        KeyCode::Backspace => state.backspace(),
-        KeyCode::Delete => state.delete_char(),
+        KeyCode::Backspace => {
+            state.backspace();
+            if state.input.is_empty() && state.last_typing_sent.is_some() {
+                send_typing_signal(state, false, net_cmd).await;
+            }
+        }
+        KeyCode::Delete => {
+            state.delete_char();
+            if state.input.is_empty() && state.last_typing_sent.is_some() {
+                send_typing_signal(state, false, net_cmd).await;
+            }
+        }
         KeyCode::Enter => {
+            if state.last_typing_sent.is_some() {
+                send_typing_signal(state, false, net_cmd).await;
+            }
+            if let Some(room_name) = state.pending_room_create.clone() {
+                let code = state.take_input();
+                if code.trim().is_empty() {
+                    state.status_hint = format!(
+                        "Secret code cannot be empty for #{room_name} (Esc to cancel)"
+                    );
+                } else {
+                    state.pending_room_create = None;
+                    if let Err(e) = create_room_with_code(state, room_name, &code) {
+                        state.push_notice("ERR", format!("Room create failed: {e}"));
+                    }
+                }
+                return Ok(());
+            }
             let text = state.take_input();
             if let Err(e) = handle_submit(state, text, net_cmd).await {
                 state.push_notice("ERR", format!("Command error: {e}"));
@@ -256,10 +366,98 @@ async fn handle_key_event(
         }
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             state.insert_char(ch);
+            if state.pending_room_create.is_none() && !state.input.starts_with('/') {
+                send_typing_signal(state, true, net_cmd).await;
+            }
         }
         _ => {}
     }
     Ok(())
+}
+
+const TYPING_THROTTLE: Duration = Duration::from_secs(2);
+const TYPING_EXPIRY: Duration = Duration::from_secs(4);
+
+async fn send_typing_signal(
+    state: &mut AppState,
+    is_typing: bool,
+    net_cmd: &mpsc::Sender<NetworkCommand>,
+) {
+    let target_conv = if is_typing {
+        let now = Instant::now();
+        if let Some((ref prev_conv, sent_at)) = state.last_typing_sent {
+            if prev_conv == &state.selected && now.duration_since(sent_at) < TYPING_THROTTLE {
+                return;
+            }
+        }
+        let conv = state.selected.clone();
+        state.last_typing_sent = Some((conv.clone(), now));
+        conv
+    } else {
+        let Some((prev_conv, _)) = state.last_typing_sent.take() else {
+            return;
+        };
+        prev_conv
+    };
+
+    match target_conv {
+        SelectedConversation::DirectPeer(pid) => {
+            if state
+                .peers
+                .get(&pid)
+                .map(|p| p.online && p.trust != PeerTrust::Blocked)
+                .unwrap_or(false)
+            {
+                let _ = net_cmd
+                    .send(NetworkCommand::SendPacket {
+                        peer_id: pid,
+                        packet: Packet::Typing {
+                            room_id: None,
+                            is_typing,
+                        },
+                    })
+                    .await;
+            }
+        }
+        SelectedConversation::Room(GLOBAL_ROOM_ID) => {
+            let _ = net_cmd
+                .send(NetworkCommand::BroadcastPacket {
+                    packet: Packet::Typing {
+                        room_id: Some(GLOBAL_ROOM_ID),
+                        is_typing,
+                    },
+                })
+                .await;
+        }
+        SelectedConversation::Room(rid) => {
+            if let Some(room) = state.rooms.get_room(rid).cloned() {
+                let pkt = Packet::Typing {
+                    room_id: Some(rid),
+                    is_typing,
+                };
+                if room.is_host(state.identity.installation_id) {
+                    for m in &room.members {
+                        if m.peer_id != state.identity.installation_id {
+                            let _ = net_cmd
+                                .send(NetworkCommand::SendPacket {
+                                    peer_id: m.peer_id,
+                                    packet: pkt.clone(),
+                                })
+                                .await;
+                        }
+                    }
+                } else {
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: room.host_id,
+                            packet: pkt,
+                        })
+                        .await;
+                }
+            }
+        }
+        SelectedConversation::SystemLog => {}
+    }
 }
 
 async fn handle_network_event(
@@ -315,16 +513,13 @@ async fn handle_network_event(
             state.push_notice(
                 "OK",
                 format!(
-                    "Connected to @{} ({}) [TLS={} trust={}]",
-                    info.identity.username,
-                    info.addr,
-                    info.encrypted_tls,
-                    info.trust.as_str()
+                    "@{} joined #global ({}) [TLS={}]",
+                    info.identity.username, info.addr, info.encrypted_tls
                 ),
             );
             state.notifications.push(
                 "PEER",
-                format!("@{} connected on LAN", info.identity.username),
+                format!("@{} joined #global", info.identity.username),
                 false,
             );
 
@@ -354,18 +549,6 @@ async fn handle_network_event(
                 }
             }
         }
-        NetworkEvent::PeerPendingApproval { identity, addr } => {
-            state.pending_approvals.insert(identity.installation_id);
-            state.push_notice(
-                "WARN",
-                format!(
-                    "New peer @{} ({addr}) fp={} — verify & run /approve {}",
-                    identity.username,
-                    identity.short_fingerprint(),
-                    identity.username
-                ),
-            );
-        }
         NetworkEvent::PeerDisconnected {
             peer_id,
             username,
@@ -374,6 +557,7 @@ async fn handle_network_event(
             if let Some(p) = state.peers.get_mut(&peer_id) {
                 p.online = false;
             }
+            state.clear_peer_typing(peer_id);
             let affected_rooms = state.rooms.mark_host_offline(peer_id);
             for rid in affected_rooms {
                 if let Some(r) = state.rooms.get_room(rid) {
@@ -430,6 +614,9 @@ async fn handle_packet(
                 &signature,
             ) {
                 Ok(msg) => {
+                    if let Some(p) = state.peers.get_mut(&from) {
+                        p.typing_until = None;
+                    }
                     state.storage.save_message(&msg)?;
                     if state.selected == SelectedConversation::DirectPeer(from)
                         && !state.phoenix.is_active()
@@ -527,10 +714,21 @@ async fn handle_packet(
         } => {
             if let Some(p) = state.peers.get_mut(&from) {
                 p.typing_until = if is_typing {
-                    Some(Instant::now() + Duration::from_secs(4))
+                    Some(Instant::now() + TYPING_EXPIRY)
                 } else {
                     None
                 };
+            }
+        }
+        Packet::Typing {
+            room_id: Some(rid),
+            is_typing,
+        } => {
+            let map = state.room_typing.entry(rid).or_default();
+            if is_typing {
+                map.insert(from, Instant::now() + TYPING_EXPIRY);
+            } else {
+                map.remove(&from);
             }
         }
         Packet::ProfileUpdate {
@@ -569,7 +767,14 @@ async fn handle_packet(
             room_name,
             password,
         } => {
-            let target_id = if room_id.is_nil() {
+            let join_by_code = room_id.is_nil() && room_name.is_empty();
+            let target_id = if join_by_code {
+                password.as_deref().and_then(|code| {
+                    state
+                        .rooms
+                        .find_hosted_by_secret_code(state.identity.installation_id, code)
+                })
+            } else if room_id.is_nil() {
                 state.rooms.find_by_name(&room_name).map(|r| r.room_id)
             } else {
                 Some(room_id)
@@ -715,6 +920,74 @@ async fn handle_packet(
             nonce,
             signature,
         } => {
+            if room_id == GLOBAL_ROOM_ID {
+                if from != sender_id {
+                    state.push_notice(
+                        "SEC",
+                        format!(
+                            "Rejected spoofed #global message from @{}",
+                            sender.identity.username
+                        ),
+                    );
+                    return Ok(());
+                }
+                match open_global_message(
+                    &state.identity,
+                    &sender.identity,
+                    msg_id,
+                    sender_id,
+                    key_epoch,
+                    timestamp,
+                    &ciphertext_b64,
+                    &nonce,
+                    &signature,
+                ) {
+                    Ok(content) => {
+                        if let Some(map) = state.room_typing.get_mut(&GLOBAL_ROOM_ID) {
+                            map.remove(&sender_id);
+                        }
+                        let msg = StoredMessage {
+                            msg_id,
+                            conversation_id: GLOBAL_ROOM_ID,
+                            is_room: true,
+                            sender_id,
+                            sender_name: sender.identity.username.clone(),
+                            recipient_id: None,
+                            content,
+                            timestamp,
+                            reply_to,
+                            edited: false,
+                            deleted: false,
+                            reactions: Vec::new(),
+                            delivery_status: "received".to_string(),
+                        };
+                        state.storage.save_message(&msg)?;
+                        if state.selected == SelectedConversation::Room(GLOBAL_ROOM_ID)
+                            && !state.phoenix.is_active()
+                        {
+                            state.messages.push(msg);
+                        } else {
+                            state.global_unread = state.global_unread.saturating_add(1);
+                        }
+                        state.notifications.push(
+                            "GLOBAL",
+                            format!("@{} in #global", sender.identity.username),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        state.push_notice(
+                            "SEC",
+                            format!(
+                                "Rejected invalid #global message from @{}: {e}",
+                                sender.identity.username
+                            ),
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
             let Some(room) = state.rooms.get_room(room_id).cloned() else {
                 return Ok(());
             };
@@ -755,6 +1028,9 @@ async fn handle_packet(
                 &nonce,
                 &signature,
             ) {
+                if let Some(map) = state.room_typing.get_mut(&room_id) {
+                    map.remove(&sender_id);
+                }
                 let msg = StoredMessage {
                     msg_id,
                     conversation_id: room_id,
@@ -979,11 +1255,8 @@ async fn handle_packet(
         }
         Packet::MessageEdit {
             room_id: Some(_), ..
-        }
-        | Packet::Typing {
-            room_id: Some(_), ..
         } => {
-            // Room-level edits and typing indicators reserved for future host relay extension.
+            // Room-level edits reserved for future host relay extension.
         }
         Packet::HandshakeInit { .. }
         | Packet::HandshakeResponse { .. }
@@ -1048,7 +1321,6 @@ pub async fn run_cli_drop(
         net_cfg,
         storage,
         config.security.require_tls,
-        true,
         config.security.rate_limit_per_sec,
         config.security.max_frame_bytes,
         ev_tx,

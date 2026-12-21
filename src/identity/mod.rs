@@ -157,7 +157,6 @@ pub fn fingerprint_from_ed25519(pubkey: &[u8; 32]) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerTrust {
-    Pending,
     Approved,
     Verified,
     Blocked,
@@ -166,7 +165,6 @@ pub enum PeerTrust {
 impl PeerTrust {
     pub fn as_str(&self) -> &'static str {
         match self {
-            PeerTrust::Pending => "pending",
             PeerTrust::Approved => "approved",
             PeerTrust::Verified => "verified",
             PeerTrust::Blocked => "blocked",
@@ -175,10 +173,10 @@ impl PeerTrust {
 
     pub fn parse(s: &str) -> Self {
         match s {
-            "approved" => PeerTrust::Approved,
             "verified" => PeerTrust::Verified,
             "blocked" => PeerTrust::Blocked,
-            _ => PeerTrust::Pending,
+            // Legacy "pending" rows are promoted automatically; no manual /approve step.
+            _ => PeerTrust::Approved,
         }
     }
 }

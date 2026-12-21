@@ -13,7 +13,7 @@ use crate::network::diagnostics::format_bytes;
 use crate::network::NetworkCommand;
 use crate::phoenix::PhoenixTheme;
 use crate::protocol::Packet;
-use crate::rooms::{seal_room_message, RoomStateBackend};
+use crate::rooms::{seal_global_message, seal_room_message, RoomStateBackend, GLOBAL_ROOM_ID, GLOBAL_ROOM_NAME};
 use crate::security::{validate_room_name, validate_text_message};
 use crate::storage::StoredMessage;
 use crate::transfer::TransferState;
@@ -129,6 +129,62 @@ pub async fn send_room_text(
     reply_to: Option<Uuid>,
     net_cmd: &tokio::sync::mpsc::Sender<NetworkCommand>,
 ) -> Result<()> {
+    if room_id == GLOBAL_ROOM_ID {
+        let msg_id = Uuid::new_v4();
+        let now = Utc::now();
+        let targets: Vec<_> = state
+            .peers
+            .values()
+            .filter(|p| p.online && p.trust != PeerTrust::Blocked)
+            .cloned()
+            .collect();
+        let delivery_status = if targets.is_empty() { "queued" } else { "sent" };
+
+        let stored = StoredMessage {
+            msg_id,
+            conversation_id: GLOBAL_ROOM_ID,
+            is_room: true,
+            sender_id: state.identity.installation_id,
+            sender_name: state.identity.username.clone(),
+            recipient_id: None,
+            content: text.clone(),
+            timestamp: now,
+            reply_to,
+            edited: false,
+            deleted: false,
+            reactions: Vec::new(),
+            delivery_status: delivery_status.to_string(),
+        };
+        state.storage.save_message(&stored)?;
+        if state.selected == SelectedConversation::Room(GLOBAL_ROOM_ID) {
+            state.messages.push(stored);
+        }
+
+        if targets.is_empty() {
+            state.status_hint =
+                "Saved locally in #global — waiting for LAN peers to connect".to_string();
+        } else {
+            for peer in targets {
+                if let Ok(pkt) = seal_global_message(
+                    &state.identity,
+                    &peer.identity,
+                    msg_id,
+                    &text,
+                    now,
+                    reply_to,
+                ) {
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: peer.identity.installation_id,
+                            packet: pkt,
+                        })
+                        .await;
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let Some(room) = state.rooms.get_room(room_id).cloned() else {
         state.push_notice("ERR", "Room not found.");
         return Ok(());
@@ -189,6 +245,38 @@ pub async fn send_room_text(
             })
             .await;
     }
+    Ok(())
+}
+
+pub fn create_room_with_code(
+    state: &mut AppState,
+    name: String,
+    secret_code: &str,
+) -> Result<()> {
+    let code = secret_code.trim();
+    if code.is_empty() {
+        state.push_notice("ERR", "Secret code cannot be empty. Press Esc to cancel.");
+        return Ok(());
+    }
+    let room = state.rooms.create_hosted_room(
+        &state.identity,
+        name.clone(),
+        "Private room (join with /room <secret-code>)".to_string(),
+        true,
+        Some(code),
+    )?;
+    state.storage.save_room(&room.to_stored())?;
+    state.storage.upsert_room_member(
+        room.room_id,
+        state.identity.installation_id,
+        "host",
+    )?;
+    state.select_conversation(SelectedConversation::Room(room.room_id));
+    state.status_hint = format!("Created #{name} — share the secret code so members can run /room <code>");
+    state.push_notice(
+        "OK",
+        format!("Created room #{name}. Members can join with /room <secret-code>."),
+    );
     Ok(())
 }
 
@@ -280,36 +368,12 @@ async fn handle_slash_command(
                 state.push_notice("ERR", "Usage: /disconnect <USER>");
             }
         }
-        "/approve" => {
-            let Some(peer) = state.find_peer_by_query(arg1).cloned() else {
-                state.push_notice("ERR", "Usage: /approve <USER>");
-                return Ok(());
-            };
-            let pid = peer.identity.installation_id;
-            state.storage.set_peer_trust(pid, PeerTrust::Approved)?;
-            state.pending_approvals.remove(&pid);
-            if let Some(entry) = state.peers.get_mut(&pid) {
-                entry.trust = PeerTrust::Approved;
-            }
-            let _ = net_cmd
-                .send(NetworkCommand::ApprovePeer { peer_id: pid })
-                .await;
-            state.push_notice(
-                "OK",
-                format!(
-                    "Approved @{} (fp: {}).",
-                    peer.identity.username,
-                    peer.identity.short_fingerprint()
-                ),
-            );
-        }
         "/block" => {
             let Some(peer) = state.find_peer_by_query(arg1).cloned() else {
                 state.push_notice("ERR", "Usage: /block <USER>");
                 return Ok(());
             };
             let pid = peer.identity.installation_id;
-            state.pending_approvals.remove(&pid);
             if let Some(entry) = state.peers.get_mut(&pid) {
                 entry.trust = PeerTrust::Blocked;
                 entry.online = false;
@@ -337,26 +401,54 @@ async fn handle_slash_command(
         }
         "/create" => {
             let Ok(name) = validate_room_name(arg1) else {
-                state.push_notice("ERR", "Usage: /create <ROOM_NAME> [PASSWORD]");
+                state.push_notice("ERR", "Usage: /create <ROOM_NAME> [SECRET_CODE]");
                 return Ok(());
             };
-            let pw = if rest.is_empty() { None } else { Some(rest) };
-            let is_private = pw.is_some();
-            let room = state.rooms.create_hosted_room(
-                &state.identity,
-                name.clone(),
-                "Host-managed LAN room".to_string(),
-                is_private,
-                pw,
-            )?;
-            state.storage.save_room(&room.to_stored())?;
-            state.storage.upsert_room_member(
-                room.room_id,
-                state.identity.installation_id,
-                "host",
-            )?;
-            state.select_conversation(SelectedConversation::Room(room.room_id));
-            state.status_hint = format!("Created hosted room #{name} (invite peers with /invite)");
+            if name.eq_ignore_ascii_case(GLOBAL_ROOM_NAME) {
+                state.select_conversation(SelectedConversation::Room(GLOBAL_ROOM_ID));
+                state.status_hint = "#global already exists and is auto-joined by all peers".into();
+                return Ok(());
+            }
+            if rest.is_empty() {
+                // Prompt interactively for a secret code (masked in the composer).
+                state.pending_room_create = Some(name.clone());
+                state.status_hint = format!(
+                    "Enter secret code for #{name} and press Enter (Esc to cancel)"
+                );
+            } else {
+                create_room_with_code(state, name, rest)?;
+            }
+        }
+        "/room" => {
+            let code = if rest.is_empty() {
+                arg1.to_string()
+            } else {
+                format!("{arg1} {rest}")
+            };
+            let code = code.trim();
+            if code.is_empty() {
+                state.push_notice("ERR", "Usage: /room <SECRET_CODE>");
+                return Ok(());
+            }
+            // If we already host a room matching this secret code, switch straight into it.
+            if let Some(rid) = state
+                .rooms
+                .find_hosted_by_secret_code(state.identity.installation_id, code)
+            {
+                state.select_conversation(SelectedConversation::Room(rid));
+                state.status_hint = "Switched to hosted room".into();
+                return Ok(());
+            }
+            let pkt = Packet::RoomJoinRequest {
+                room_id: Uuid::nil(),
+                room_name: String::new(),
+                password: Some(code.to_string()),
+            };
+            let _ = net_cmd
+                .send(NetworkCommand::BroadcastPacket { packet: pkt })
+                .await;
+            state.status_hint =
+                "Joining room with secret code — waiting for room host...".into();
         }
         "/join" => {
             if arg1.is_empty() {
@@ -364,6 +456,10 @@ async fn handle_slash_command(
                 return Ok(());
             }
             let needle = arg1.trim_start_matches('#');
+            if needle.eq_ignore_ascii_case(GLOBAL_ROOM_NAME) {
+                state.select_conversation(SelectedConversation::Room(GLOBAL_ROOM_ID));
+                return Ok(());
+            }
             let pw = if rest.is_empty() {
                 None
             } else {
@@ -404,6 +500,10 @@ async fn handle_slash_command(
                 state.push_notice("ERR", "Select a room channel to leave.");
                 return Ok(());
             };
+            if rid == GLOBAL_ROOM_ID {
+                state.push_notice("INFO", "You cannot leave #global.");
+                return Ok(());
+            }
             if let Some(room) = state.rooms.remove_room(rid) {
                 let _ = state.storage.delete_room(rid);
                 if room.is_host(state.identity.installation_id) {
@@ -438,6 +538,13 @@ async fn handle_slash_command(
                 state.push_notice("ERR", "Switch to a room channel before running /invite.");
                 return Ok(());
             };
+            if rid == GLOBAL_ROOM_ID {
+                state.push_notice(
+                    "INFO",
+                    "#global automatically includes all connected LAN peers — no invite needed.",
+                );
+                return Ok(());
+            }
             let Some(peer) = state.find_peer_by_query(arg1).cloned() else {
                 state.push_notice("ERR", "Usage: /invite <USER>");
                 return Ok(());
@@ -466,6 +573,13 @@ async fn handle_slash_command(
                 state.push_notice("ERR", "Switch to a room channel to kick a member.");
                 return Ok(());
             };
+            if rid == GLOBAL_ROOM_ID {
+                state.push_notice(
+                    "INFO",
+                    "Use /block <USER> to disconnect and block a peer from #global.",
+                );
+                return Ok(());
+            }
             let Some(peer) = state.find_peer_by_query(arg1).cloned() else {
                 state.push_notice("ERR", "Usage: /kick <USER>");
                 return Ok(());
@@ -888,6 +1002,10 @@ async fn handle_slash_command(
         }
         "/settings" => {
             state.overlay = OverlayView::Settings;
+        }
+        "/update" => {
+            state.request_manual_update = true;
+            state.status_hint = "Checking GitHub for Offcord updates...".to_string();
         }
         "/phoenix" => {
             let theme = if arg1.is_empty() {

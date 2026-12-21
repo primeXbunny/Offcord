@@ -22,7 +22,7 @@ connect_peers = []
 auto_reconnect = true
 
 [security]
-auto_approve_peers = false
+auto_approve_peers = true
 require_tls = true
 require_e2ee = true
 rate_limit_per_sec = 30
@@ -52,3 +52,7 @@ show_branding = false
 unicode_icons = true
 show_member_panel = true
 bell_on_message = false
+
+[update]
+auto_update = true
+check_interval_mins = 30

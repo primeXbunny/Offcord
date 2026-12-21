@@ -9,9 +9,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use offcord::config::NetworkConfig;
+use offcord::identity::PeerTrust;
 use offcord::messaging::{open_direct_message, seal_direct_message};
 use offcord::network::{NetworkEvent, NetworkManager};
 use offcord::protocol::{AckStatus, Packet};
+use offcord::rooms::{open_global_message, seal_global_message, GLOBAL_ROOM_ID};
 use offcord::storage::Storage;
 use offcord::transfer::{TransferManager, TransferState};
 
@@ -41,7 +43,6 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
         net_cfg.clone(),
         st_a.clone(),
         true,
-        false, // Default manual approval must emit PeerPendingApproval
         30,
         2 * 1024 * 1024,
         ev_tx_a,
@@ -55,7 +56,6 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
         net_cfg,
         st_b.clone(),
         true,
-        false,
         30,
         2 * 1024 * 1024,
         ev_tx_b,
@@ -68,24 +68,20 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
     let dial_addr = format!("127.0.0.1:{port_b}").parse().unwrap();
     mgr_a.connect(dial_addr).await.unwrap();
 
-    // Wait for both sides to complete TLS + mutual Ed25519 challenge-response handshake.
+    // Wait for both sides to complete TLS + mutual Ed25519 challenge-response handshake
+    // and be auto-approved immediately (no /approve required).
     let mut a_connected = false;
     let mut b_connected = false;
-    let mut a_pending = false;
-    let mut b_pending = false;
 
     timeout(Duration::from_secs(10), async {
-        while !(a_connected && b_connected && a_pending && b_pending) {
+        while !(a_connected && b_connected) {
             tokio::select! {
                 Some(ev) = ev_rx_a.recv() => match ev {
                     NetworkEvent::PeerConnected(info) => {
                         assert_eq!(info.identity.installation_id, id_b.installation_id);
                         assert!(info.encrypted_tls);
+                        assert_eq!(info.trust, PeerTrust::Approved);
                         a_connected = true;
-                    }
-                    NetworkEvent::PeerPendingApproval { identity, .. } => {
-                        assert_eq!(identity.username, "Alex");
-                        a_pending = true;
                     }
                     NetworkEvent::PeerError { target, error } => panic!("A connect error to {target}: {error}"),
                     _ => {}
@@ -94,11 +90,8 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
                     NetworkEvent::PeerConnected(info) => {
                         assert_eq!(info.identity.installation_id, id_a.installation_id);
                         assert!(info.encrypted_tls);
+                        assert_eq!(info.trust, PeerTrust::Approved);
                         b_connected = true;
-                    }
-                    NetworkEvent::PeerPendingApproval { identity, .. } => {
-                        assert_eq!(identity.username, "Farhan");
-                        b_pending = true;
                     }
                     _ => {}
                 },
@@ -107,6 +100,62 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
     })
     .await
     .expect("timed out waiting for mutual TLS+Ed25519 handshake");
+
+    // Exchange an E2EE #global message immediately without any approval or room join.
+    let global_msg_id = Uuid::new_v4();
+    let global_now = Utc::now();
+    let global_pkt = seal_global_message(
+        &id_a,
+        &id_b.to_public(),
+        global_msg_id,
+        "Hello everyone in #global!",
+        global_now,
+        None,
+    )
+    .unwrap();
+    mgr_a
+        .send_packet(id_b.installation_id, global_pkt)
+        .await
+        .unwrap();
+
+    let mut global_ok = false;
+    timeout(Duration::from_secs(5), async {
+        while !global_ok {
+            if let Some(NetworkEvent::PacketReceived { from, packet }) = ev_rx_b.recv().await {
+                if let Packet::RoomMessage {
+                    room_id,
+                    msg_id: mid,
+                    sender_id,
+                    key_epoch,
+                    timestamp,
+                    ciphertext_b64,
+                    nonce,
+                    signature,
+                    ..
+                } = packet
+                {
+                    assert_eq!(from, id_a.installation_id);
+                    assert_eq!(room_id, GLOBAL_ROOM_ID);
+                    let content = open_global_message(
+                        &id_b,
+                        &id_a.to_public(),
+                        mid,
+                        sender_id,
+                        key_epoch,
+                        timestamp,
+                        &ciphertext_b64,
+                        &nonce,
+                        &signature,
+                    )
+                    .unwrap();
+                    assert_eq!(content, "Hello everyone in #global!");
+                    global_ok = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out receiving E2EE #global message");
 
     // Exchange an E2EE direct message and delivery acknowledgement.
     let msg_id = Uuid::new_v4();
@@ -285,8 +334,8 @@ async fn blocked_peer_cannot_connect() {
         ..NetworkConfig::default()
     };
 
-    let mgr_a = NetworkManager::start(id_a, net_cfg.clone(), st_a, true, true, 30, 2 * 1024 * 1024, ev_tx_a, cancel.clone()).await.unwrap();
-    let mgr_b = NetworkManager::start(id_b, net_cfg, st_b, true, true, 30, 2 * 1024 * 1024, ev_tx_b, cancel.clone()).await.unwrap();
+    let mgr_a = NetworkManager::start(id_a, net_cfg.clone(), st_a, true, 30, 2 * 1024 * 1024, ev_tx_a, cancel.clone()).await.unwrap();
+    let mgr_b = NetworkManager::start(id_b, net_cfg, st_b, true, 30, 2 * 1024 * 1024, ev_tx_b, cancel.clone()).await.unwrap();
 
     let addr = format!("127.0.0.1:{}", mgr_b.local_addr.port()).parse().unwrap();
     mgr_a.connect(addr).await.unwrap();

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use crate::identity::{LocalIdentity, PeerIdentity, PeerTrust};
 use crate::network::{DiscoveredPeer, NetworkDiagnostics};
 use crate::notifications::NotificationManager;
 use crate::phoenix::PhoenixController;
-use crate::rooms::{RoomManager, RoomStateBackend};
+use crate::rooms::{RoomManager, RoomStateBackend, GLOBAL_ROOM_ID};
 use crate::storage::{Storage, StoredMessage};
 use crate::transfer::TransferManager;
 
@@ -64,7 +64,15 @@ pub struct AppState {
 
     pub peers: HashMap<Uuid, PeerEntry>,
     pub discovered: HashMap<Uuid, DiscoveredPeer>,
-    pub pending_approvals: HashSet<Uuid>,
+    pub global_unread: usize,
+    /// Active typing indicators per room: room_id -> (peer_id -> expires_at).
+    pub room_typing: HashMap<Uuid, HashMap<Uuid, Instant>>,
+    /// Throttle tracking for our own outgoing typing indicator packets.
+    pub last_typing_sent: Option<(SelectedConversation, Instant)>,
+    /// When set, the next Enter creates a room with this name using the typed secret code.
+    pub pending_room_create: Option<String>,
+    /// Set by `/update` to trigger an immediate background GitHub update check.
+    pub request_manual_update: bool,
 
     pub selected: SelectedConversation,
     pub messages: Vec<StoredMessage>,
@@ -147,8 +155,12 @@ impl AppState {
             diagnostics: None,
             peers,
             discovered: HashMap::new(),
-            pending_approvals: HashSet::new(),
-            selected: SelectedConversation::SystemLog,
+            global_unread: 0,
+            room_typing: HashMap::new(),
+            last_typing_sent: None,
+            pending_room_create: None,
+            request_manual_update: false,
+            selected: SelectedConversation::Room(GLOBAL_ROOM_ID),
             messages: Vec::new(),
             system_notices: Vec::new(),
             input: String::new(),
@@ -159,7 +171,7 @@ impl AppState {
             show_member_panel,
             overlay: OverlayView::None,
             should_quit: false,
-            status_hint: "Type /help for commands • F12: Phoenix Mode".to_string(),
+            status_hint: "#global (auto-joined) • /help for commands • F12: Phoenix Mode".to_string(),
         };
 
         state.push_notice(
@@ -170,6 +182,7 @@ impl AppState {
             "SEC",
             format!("Device ID: {} | Fingerprint: {}", state.identity.installation_id, state.identity.short_fingerprint()),
         );
+        state.select_conversation(SelectedConversation::Room(GLOBAL_ROOM_ID));
         state
     }
 
@@ -199,6 +212,9 @@ impl AppState {
                     .unwrap_or_default();
             }
             SelectedConversation::Room(rid) => {
+                if rid == GLOBAL_ROOM_ID {
+                    self.global_unread = 0;
+                }
                 self.messages = self
                     .storage
                     .get_conversation_messages(rid, 200)
@@ -207,6 +223,34 @@ impl AppState {
             SelectedConversation::SystemLog => {
                 self.messages.clear();
             }
+        }
+    }
+
+    pub fn active_room_typers(&self, room_id: Uuid) -> Vec<String> {
+        let now = Instant::now();
+        let Some(map) = self.room_typing.get(&room_id) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = map
+            .iter()
+            .filter(|(_, exp)| **exp > now)
+            .filter_map(|(pid, _)| {
+                self.peers
+                    .get(pid)
+                    .filter(|p| p.online && p.trust != PeerTrust::Blocked)
+                    .map(|p| p.identity.username.clone())
+            })
+            .collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names
+    }
+
+    pub fn clear_peer_typing(&mut self, peer_id: Uuid) {
+        if let Some(p) = self.peers.get_mut(&peer_id) {
+            p.typing_until = None;
+        }
+        for map in self.room_typing.values_mut() {
+            map.remove(&peer_id);
         }
     }
 
@@ -246,9 +290,14 @@ impl AppState {
     }
 
     pub fn cycle_conversation(&mut self, forward: bool) {
-        let mut items = vec![SelectedConversation::SystemLog];
+        let mut items = vec![
+            SelectedConversation::Room(GLOBAL_ROOM_ID),
+            SelectedConversation::SystemLog,
+        ];
         for r in self.rooms.list_rooms() {
-            items.push(SelectedConversation::Room(r.room_id));
+            if r.room_id != GLOBAL_ROOM_ID {
+                items.push(SelectedConversation::Room(r.room_id));
+            }
         }
         for p in self.sorted_peers() {
             items.push(SelectedConversation::DirectPeer(p.identity.installation_id));
@@ -328,7 +377,10 @@ impl AppState {
         let text = std::mem::take(&mut self.input);
         self.cursor_pos = 0;
         self.history_idx = None;
-        if !text.trim().is_empty() {
+        let is_secret = self.pending_room_create.is_some()
+            || text.trim_start().to_lowercase().starts_with("/room ")
+            || text.trim_start().to_lowercase().starts_with("/create ");
+        if !text.trim().is_empty() && !is_secret {
             self.input_history.push(text.clone());
             if self.input_history.len() > 100 {
                 self.input_history.remove(0);

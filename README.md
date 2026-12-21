@@ -147,7 +147,7 @@ sequenceDiagram
     B-->>A: HandshakeResponse (pubkeys, nonceB, Ed25519 sig)
     A->>A: Verify sig & TOFU key pin
     A->>B: HandshakeConfirm (Ed25519 sig)
-    Note over A,B: Both peers flagged Pending until /approve
+    Note over A,B: Both peers auto-approved into #global (blocked peers still rejected)
     A->>B: DirectMessage (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Sig)
     B-->>A: MessageAck (Delivered)
 ```
@@ -258,9 +258,7 @@ offcord --username Bob
 # If discovery is blocked, connect manually from B:
 /connect <COMPUTER_A_IP>:45454
 
-# Verify fingerprints out-of-band, then approve on both sides:
-/approve Bob      # on Alice
-/approve Alice    # on Bob
+# Both peers automatically enter #global chat — no approval needed!
 ```
 
 ### Test Two Isolated Instances on One Machine
@@ -285,17 +283,17 @@ offcord --username Bob --port 45464 --data-dir /tmp/offcord-bob --no-discovery -
 | `PgUp` / `PgDn` | Scroll message history |
 | `F1` / `F2` | Toggle Help overlay / Members & Drops panel |
 | `/connect IP[:PORT]` | Manually connect to a LAN peer |
-| `/approve USER` · `/block USER` | Approve or block a peer after checking fingerprint |
+| `/block USER` | Block & disconnect a peer |
 | `/users` · `/me` · `/ping USER` | Inspect peers, your device identity, or live RTT |
 | `/msg USER TEXT` | Send encrypted direct message |
-| `/create ROOM [PW]` · `/join ROOM [PW]` | Create or join a host-managed group room |
+| `/create ROOM [CODE]` · `/room CODE` | Create a secret-code room (prompts interactively) or join with `/room <code>` |
 | `/invite USER` · `/kick USER` · `/leave` | Manage room membership (kick rotates room key) |
 | `/file PATH` | Offer a file to the active DM peer |
 | `/accept` · `/reject` · `/pause` · `/resume` · `/cancel <ID>` | Control Offcord Drop transfers |
 | `/edit` · `/delete` · `/reply` · `/react <ID> ...` | Edit, delete, reply to, or react to messages |
 | `/search TEXT` · `/history` | Search encrypted local SQLite history |
 | `/network` | Show real interfaces, ports, mDNS/UDP state & traffic counters |
-| `/settings` · `/phoenix [THEME]` · `/normal` · `/quit` | Settings, mode switching, graceful exit |
+| `/settings` · `/update` · `/phoenix [THEME]` · `/normal` · `/quit` | Settings, GitHub auto-update, mode switching, graceful exit |
 
 ---
 

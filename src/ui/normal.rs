@@ -9,7 +9,7 @@ use ratatui::{
 use crate::app::state::{AppState, OverlayView, SelectedConversation};
 use crate::identity::PeerTrust;
 use crate::network::diagnostics::format_bytes;
-use crate::rooms::RoomStateBackend;
+use crate::rooms::{RoomStateBackend, GLOBAL_ROOM_ID};
 use crate::transfer::TransferDirection;
 
 const BG: Color = Color::Rgb(16, 18, 24);
@@ -139,29 +139,41 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         "CHANNELS",
         Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
     ))));
-    let rooms = state.rooms.list_rooms();
-    if rooms.is_empty() {
-        items.push(ListItem::new(Line::from(Span::styled(
-            "  /create room",
-            Style::default().fg(MUTED),
-        ))));
+    let global_active = state.selected == SelectedConversation::Room(GLOBAL_ROOM_ID);
+    let global_unread = if state.global_unread > 0 {
+        format!(" ({})", state.global_unread)
     } else {
-        for r in rooms {
-            let active = state.selected == SelectedConversation::Room(r.room_id);
-            let marker = if r.host_offline { "!" } else { "#" };
-            let prefix = if active { ">" } else { " " };
-            let style = if active {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else if r.host_offline {
-                Style::default().fg(AMBER)
-            } else {
-                Style::default().fg(TEXT)
-            };
-            items.push(ListItem::new(Line::from(Span::styled(
-                format!("{prefix} {marker} {}", r.name),
-                style,
-            ))));
+        String::new()
+    };
+    items.push(ListItem::new(Line::from(Span::styled(
+        format!(
+            "{} # global{global_unread}",
+            if global_active { ">" } else { " " }
+        ),
+        if global_active {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        },
+    ))));
+    for r in state.rooms.list_rooms() {
+        if r.room_id == GLOBAL_ROOM_ID {
+            continue;
         }
+        let active = state.selected == SelectedConversation::Room(r.room_id);
+        let marker = if r.host_offline { "!" } else { "#" };
+        let prefix = if active { ">" } else { " " };
+        let style = if active {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else if r.host_offline {
+            Style::default().fg(AMBER)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        items.push(ListItem::new(Line::from(Span::styled(
+            format!("{prefix} {marker} {}", r.name),
+            style,
+        ))));
     }
 
     // Direct Messages
@@ -185,7 +197,6 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Span::styled("○ ", Style::default().fg(MUTED))
             };
             let badge = match p.trust {
-                PeerTrust::Pending => " ?",
                 PeerTrust::Blocked => " ✕",
                 PeerTrust::Verified => " ✓",
                 PeerTrust::Approved => "",
@@ -274,7 +285,9 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             }
         }
         SelectedConversation::Room(rid) => {
-            if let Some(r) = state.rooms.get_room(*rid) {
+            if *rid == GLOBAL_ROOM_ID {
+                " #global — LAN chat (auto-joined, E2EE) ".to_string()
+            } else if let Some(r) = state.rooms.get_room(*rid) {
                 let host_flag = if r.host_offline { " [HOST OFFLINE]" } else { "" };
                 let desc = if r.description.is_empty() {
                     String::new()
@@ -324,15 +337,6 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 render_message_lines(&mut lines, state);
             }
             if let Some(p) = state.peers.get(pid) {
-                if p.trust == PeerTrust::Pending {
-                    lines.push(Line::from(Span::styled(
-                        format!(
-                            "⚠ Peer pending approval. Verify fingerprint above, then run /approve {} or /block {}.",
-                            p.identity.username, p.identity.username
-                        ),
-                        Style::default().fg(AMBER),
-                    )));
-                }
                 if let Some(until) = p.typing_until {
                     if until > std::time::Instant::now() {
                         lines.push(Line::from(Span::styled(
@@ -343,14 +347,34 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 }
             }
         }
-        SelectedConversation::Room(_) => {
+        SelectedConversation::Room(rid) => {
             if state.messages.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "Room is quiet. Send a message or invite a peer with /invite <user>.",
-                    Style::default().fg(MUTED),
-                )));
+                if *rid == GLOBAL_ROOM_ID {
+                    lines.push(Line::from(Span::styled(
+                        "Welcome to #global! Connected LAN peers join automatically — no approval needed.",
+                        Style::default().fg(MUTED),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        "Messages are end-to-end encrypted (X25519 + ChaCha20-Poly1305). Type a message or /help.",
+                        Style::default().fg(MUTED),
+                    )));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        "Room is quiet. Send a message or invite a peer with /invite <user>.",
+                        Style::default().fg(MUTED),
+                    )));
+                }
             } else {
                 render_message_lines(&mut lines, state);
+            }
+            let typers = state.active_room_typers(*rid);
+            if !typers.is_empty() {
+                let label = match typers.len() {
+                    1 => format!("{} is typing...", typers[0]),
+                    2 => format!("{} and {} are typing...", typers[0], typers[1]),
+                    n => format!("{} and {} more are typing...", typers[0], n - 1),
+                };
+                lines.push(Line::from(Span::styled(label, Style::default().fg(CYAN))));
             }
         }
     }
@@ -398,33 +422,56 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     };
 
     // Composer input box
-    let placeholder = match &state.selected {
-        SelectedConversation::SystemLog => "Type /help, /connect IP, /create room, or /users...",
-        _ => "Type a message or /command (Enter to send)...",
-    };
-    let composer_line = if state.input.is_empty() {
-        Line::from(vec![
-            Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled(placeholder, Style::default().fg(MUTED)),
-        ])
+    let composer_line = if let Some(ref room_name) = state.pending_room_create {
+        if state.input.is_empty() {
+            Line::from(vec![
+                Span::styled("🔒 ", Style::default().fg(AMBER)),
+                Span::styled(
+                    format!("Enter secret code for #{room_name} (Esc to cancel)..."),
+                    Style::default().fg(MUTED),
+                ),
+            ])
+        } else {
+            let masked = "•".repeat(state.input.chars().count());
+            Line::from(vec![
+                Span::styled("🔒 ", Style::default().fg(AMBER)),
+                Span::styled(masked, Style::default().fg(TEXT)),
+            ])
+        }
     } else {
-        Line::from(vec![
-            Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled(&state.input, Style::default().fg(TEXT)),
-        ])
+        let placeholder = match &state.selected {
+            SelectedConversation::SystemLog => "Type /help, /connect IP, /create room, or /room code...",
+            _ => "Type a message or /command (Enter to send)...",
+        };
+        if state.input.is_empty() {
+            Line::from(vec![
+                Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled(placeholder, Style::default().fg(MUTED)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled(&state.input, Style::default().fg(TEXT)),
+            ])
+        }
+    };
+    let border_color = if state.pending_room_create.is_some() {
+        AMBER
+    } else {
+        ACCENT
     };
     frame.render_widget(
         Paragraph::new(composer_line).block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(ACCENT))
+                .border_style(Style::default().fg(border_color))
                 .style(Style::default().bg(SIDEBAR_BG)),
         ),
         chunks[composer_idx],
     );
 
     // Position terminal cursor inside composer when active.
-    let inner_x = chunks[composer_idx].x + 3;
+    let inner_x = chunks[composer_idx].x + if state.pending_room_create.is_some() { 4 } else { 3 };
     let inner_y = chunks[composer_idx].y + 1;
     let cursor_chars = state.input[..state.cursor_pos].chars().count() as u16;
     let max_x = chunks[composer_idx].x + chunks[composer_idx].width.saturating_sub(2);
@@ -504,7 +551,7 @@ fn render_right_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     ])];
 
     match &state.selected {
-        SelectedConversation::Room(rid) => {
+        SelectedConversation::Room(rid) if *rid != GLOBAL_ROOM_ID => {
             if let Some(r) = state.rooms.get_room(*rid) {
                 for m in &r.members {
                     if m.peer_id == state.identity.installation_id {
@@ -616,11 +663,6 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         if state.mdns_active { "on" } else { "off" },
         if state.udp_active { "on" } else { "off" }
     );
-    let pending = if !state.pending_approvals.is_empty() {
-        format!(" | {} PENDING", state.pending_approvals.len())
-    } else {
-        String::new()
-    };
     let bar = Line::from(vec![
         Span::styled(
             format!(" {online} PEERS "),
@@ -628,7 +670,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ),
         Span::styled("| LAN ONLY | ", Style::default().fg(CYAN)),
         Span::styled("ENCRYPTED ", Style::default().fg(GREEN)),
-        Span::styled(format!("| {disc}{pending} "), Style::default().fg(MUTED)),
+        Span::styled(format!("| {disc} "), Style::default().fg(MUTED)),
         Span::styled(format!("| {}", state.status_hint), Style::default().fg(MUTED)),
     ]);
     frame.render_widget(Paragraph::new(bar).style(Style::default().bg(SIDEBAR_BG)), area);
@@ -648,13 +690,13 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  Ctrl+Q / Ctrl+C   Quit Offcord gracefully"),
         Line::from(""),
         Line::from("  /connect IP[:P]   Connect manually to a LAN peer"),
-        Line::from("  /approve USER     Approve a pending peer after verifying fingerprint"),
         Line::from("  /block USER       Block & disconnect a peer"),
         Line::from("  /disconnect USER  Disconnect active session"),
         Line::from("  /users            List known, online & discovered peers"),
         Line::from("  /msg USER TEXT    Send encrypted direct message"),
-        Line::from("  /create ROOM [PW] Create a hosted group room (optional password)"),
-        Line::from("  /join ROOM [PW]   Request to join a room"),
+        Line::from("  /create ROOM [C]  Create a private room (prompts for secret code)"),
+        Line::from("  /room CODE        Join a private room using its secret code"),
+        Line::from("  /join ROOM [CODE] Request to join a room by name & secret code"),
         Line::from("  /invite USER      Invite a peer to the active room"),
         Line::from("  /kick USER        Remove member & rotate room key (host only)"),
         Line::from("  /leave            Leave the current room"),
@@ -672,6 +714,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /ping USER        Measure live peer RTT"),
         Line::from("  /me               Show your device identity & fingerprint"),
         Line::from("  /settings         Show current settings"),
+        Line::from("  /update           Check GitHub & auto-update Offcord"),
         Line::from("  /phoenix [THEME]  Enter Phoenix (monitor|file_manager|network|editor)"),
         Line::from("  /quit             Exit Offcord"),
         Line::from(""),
@@ -705,13 +748,13 @@ fn render_settings_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
         Line::from(format!("Discovery Port:    {}", state.config.network.discovery_port)),
         Line::from(format!("TLS Required:      {}", state.config.security.require_tls)),
         Line::from(format!("E2EE Enabled:      {}", state.config.security.require_e2ee)),
-        Line::from(format!("Auto-approve:      {}", state.config.security.auto_approve_peers)),
         Line::from(format!("Encrypt at rest:   {}", state.config.storage.encrypt_at_rest)),
         Line::from(format!("Download dir:      {}", state.config.transfer.download_dir.display())),
         Line::from(format!("Max file size:     {}", format_bytes(state.config.transfer.max_file_size_bytes))),
         Line::from(format!("Phoenix enabled:   {}", state.config.phoenix.enabled)),
         Line::from(format!("Phoenix theme:     {}", state.phoenix.state.theme.as_str())),
         Line::from(format!("Phoenix key:       {} (fallback: {})", state.config.phoenix.activation_key, state.config.phoenix.fallback_key)),
+        Line::from(format!("Auto-update:       {} (every {}m)", state.config.update.auto_update, state.config.update.check_interval_mins)),
         Line::from(""),
         Line::from(Span::styled("Press Esc to close.", Style::default().fg(MUTED))),
     ];

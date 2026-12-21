@@ -54,10 +54,6 @@ pub enum NetworkEvent {
         username: String,
         reason: String,
     },
-    PeerPendingApproval {
-        identity: PeerIdentity,
-        addr: SocketAddr,
-    },
     PeerError {
         target: String,
         error: String,
@@ -79,7 +75,6 @@ pub enum NetworkCommand {
     BroadcastPacket { packet: Packet },
     Disconnect { peer_id: Uuid, reason: String },
     Ping { peer_id: Uuid },
-    ApprovePeer { peer_id: Uuid },
     BlockPeer { peer_id: Uuid, reason: String },
 }
 
@@ -102,7 +97,6 @@ impl NetworkManager {
         net_cfg: NetworkConfig,
         storage: Storage,
         require_tls: bool,
-        auto_approve: bool,
         rate_limit_per_sec: u32,
         max_frame_bytes: usize,
         event_tx: mpsc::Sender<NetworkEvent>,
@@ -166,7 +160,7 @@ impl NetworkManager {
                                     tokio::spawn(async move {
                                         if let Err(e) = handle_inbound(
                                             stream, addr, tls_server, identity, storage, peers,
-                                            counters, event_tx.clone(), peer_cancel, auto_approve,
+                                            counters, event_tx.clone(), peer_cancel,
                                             rate_limit_per_sec, max_frame_bytes, timeout_secs
                                         ).await {
                                             debug!(addr = %addr, error = %e, "inbound peer session ended");
@@ -208,7 +202,7 @@ impl NetworkManager {
                             tokio::spawn(async move {
                                 if let Err(e) = handle_outbound(
                                     addr, tls_client, identity, storage, peers, counters,
-                                    event_tx.clone(), peer_cancel, auto_approve,
+                                    event_tx.clone(), peer_cancel,
                                     rate_limit_per_sec, max_frame_bytes, timeout_secs,
                                 ).await {
                                     let _ = event_tx.send(NetworkEvent::PeerError {
@@ -246,12 +240,6 @@ impl NetworkManager {
                                     sent_at_ms: Utc::now().timestamp_millis(),
                                 };
                                 let _ = p.tx.try_send(pkt);
-                            }
-                        }
-                        NetworkCommand::ApprovePeer { peer_id } => {
-                            let _ = storage.set_peer_trust(peer_id, PeerTrust::Approved);
-                            if let Some(p) = peers.write().await.get_mut(&peer_id) {
-                                p.info.trust = PeerTrust::Approved;
                             }
                         }
                         NetworkCommand::BlockPeer { peer_id, reason } => {
@@ -391,7 +379,6 @@ async fn handle_inbound(
     counters: TrafficCounters,
     event_tx: mpsc::Sender<NetworkEvent>,
     cancel: CancellationToken,
-    auto_approve: bool,
     rate_limit_per_sec: u32,
     max_frame_bytes: usize,
     _timeout_secs: u64,
@@ -412,7 +399,6 @@ async fn handle_inbound(
             counters,
             event_tx,
             cancel,
-            auto_approve,
             rate_limit_per_sec,
             max_frame_bytes,
         )
@@ -429,7 +415,6 @@ async fn handle_inbound(
             counters,
             event_tx,
             cancel,
-            auto_approve,
             rate_limit_per_sec,
             max_frame_bytes,
         )
@@ -448,7 +433,6 @@ async fn handle_outbound(
     counters: TrafficCounters,
     event_tx: mpsc::Sender<NetworkEvent>,
     cancel: CancellationToken,
-    auto_approve: bool,
     rate_limit_per_sec: u32,
     max_frame_bytes: usize,
     _timeout_secs: u64,
@@ -478,7 +462,6 @@ async fn handle_outbound(
             counters,
             event_tx,
             cancel,
-            auto_approve,
             rate_limit_per_sec,
             max_frame_bytes,
         )
@@ -495,7 +478,6 @@ async fn handle_outbound(
             counters,
             event_tx,
             cancel,
-            auto_approve,
             rate_limit_per_sec,
             max_frame_bytes,
         )
@@ -515,7 +497,6 @@ async fn perform_server_handshake<S>(
     counters: TrafficCounters,
     event_tx: mpsc::Sender<NetworkEvent>,
     cancel: CancellationToken,
-    auto_approve: bool,
     rate_limit_per_sec: u32,
     max_frame_bytes: usize,
 ) -> Result<Uuid>
@@ -568,7 +549,7 @@ where
     }
 
     // Verify stored fingerprint pinning to prevent impersonation.
-    let trust = check_and_record_pin(&storage, &peer_id_pub, addr, auto_approve)?;
+    let trust = check_and_record_pin(&storage, &peer_id_pub, addr)?;
     if trust == PeerTrust::Blocked {
         bail!("peer key mismatch or blocked");
     }
@@ -638,7 +619,6 @@ async fn perform_client_handshake<S>(
     counters: TrafficCounters,
     event_tx: mpsc::Sender<NetworkEvent>,
     cancel: CancellationToken,
-    auto_approve: bool,
     rate_limit_per_sec: u32,
     max_frame_bytes: usize,
 ) -> Result<Uuid>
@@ -700,7 +680,7 @@ where
         bail!("server Ed25519 handshake signature verification failed");
     }
 
-    let trust = check_and_record_pin(&storage, &peer_id_pub, addr, auto_approve)?;
+    let trust = check_and_record_pin(&storage, &peer_id_pub, addr)?;
     if trust == PeerTrust::Blocked {
         bail!("peer key mismatch (possible MITM) or blocked");
     }
@@ -735,7 +715,6 @@ fn check_and_record_pin(
     storage: &Storage,
     peer: &PeerIdentity,
     addr: SocketAddr,
-    auto_approve: bool,
 ) -> Result<PeerTrust> {
     if let Some(existing) = storage.get_peer(peer.installation_id)? {
         // Strict key-pinning check: a peer UUID cannot silently swap its Ed25519 key!
@@ -748,11 +727,8 @@ fn check_and_record_pin(
         storage.upsert_peer(peer, existing.trust, Some(&addr.to_string()))?;
         Ok(existing.trust)
     } else {
-        let initial_trust = if auto_approve {
-            PeerTrust::Approved
-        } else {
-            PeerTrust::Pending
-        };
+        // Automatically approve new non-blocked peers into #global (no manual /approve step).
+        let initial_trust = PeerTrust::Approved;
         storage.upsert_peer(peer, initial_trust, Some(&addr.to_string()))?;
         Ok(initial_trust)
     }
@@ -802,14 +778,6 @@ async fn run_authenticated_session<S>(
     }
 
     let _ = event_tx.send(NetworkEvent::PeerConnected(info)).await;
-    if trust == PeerTrust::Pending {
-        let _ = event_tx
-            .send(NetworkEvent::PeerPendingApproval {
-                identity: peer_id_pub.clone(),
-                addr,
-            })
-            .await;
-    }
 
     // Writer task
     let write_cancel = cancel.clone();

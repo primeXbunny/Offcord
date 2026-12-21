@@ -1230,7 +1230,7 @@ fn run_migrations(conn: &Connection) -> Result<()> {
                 ed25519_public BLOB NOT NULL,
                 x25519_public BLOB NOT NULL,
                 fingerprint TEXT NOT NULL UNIQUE,
-                trust_state TEXT NOT NULL DEFAULT 'pending',
+                trust_state TEXT NOT NULL DEFAULT 'approved',
                 last_addr TEXT,
                 last_seen TEXT NOT NULL
             );
