@@ -12,8 +12,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::app::commands::{create_room_with_code, handle_submit, parse_connect_addr};
-use crate::app::state::{AppState, OverlayView, PeerEntry, SelectedConversation};
-use crate::config::{AppConfig, DEFAULT_TCP_PORT};
+use crate::app::state::{AppState, OverlayView, PeerEntry, SelectedConversation, UpdatePopup, UpdatePopupStatus};
+use crate::config::{AppConfig, APP_VERSION, DEFAULT_TCP_PORT};
 use crate::identity::PeerTrust;
 use crate::messaging::{open_direct_edit, open_direct_message, seal_direct_message, verify_delete};
 use crate::network::{
@@ -176,6 +176,15 @@ pub async fn run_tui(
         }
         if state.request_manual_update {
             state.request_manual_update = false;
+            state.update_popup = Some(UpdatePopup {
+                status: UpdatePopupStatus::Checking,
+                title: "CHECKING FOR UPDATES".to_string(),
+                current_version: format!("v{APP_VERSION}"),
+                target_version: None,
+                message: "Checking PyPI / GitHub for a newer Offcord release...".to_string(),
+                detail: Some("If a new version is found, Offcord will upgrade automatically.".to_string()),
+            });
+            state.overlay = OverlayView::Update;
             let tx = update_tx.clone();
             tokio::spawn(async move {
                 let outcome = check_and_update(None).await;
@@ -228,36 +237,113 @@ pub async fn run_tui(
 }
 
 fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutcome) {
+    let show_popup = |state: &mut AppState, popup: UpdatePopup| {
+        state.update_popup = Some(popup);
+        if state.phoenix.is_active() {
+            state.pending_update_popup = true;
+        } else {
+            state.overlay = OverlayView::Update;
+        }
+    };
+
     match outcome {
         UpdateOutcome::Updated {
-            old_commit,
-            new_commit,
-            commits,
+            from_label,
+            to_label,
+            method,
+            detail,
             ..
         } => {
             let msg = format!(
-                "Updated Offcord ({old_commit} → {new_commit}, {commits} commit(s)) & rebuilt. Restart to use new version."
+                "Updated Offcord ({from_label} → {to_label}) via {method}. Restart to launch the new version."
             );
             state.push_notice("OK", msg.clone());
-            state.status_hint = format!("Updated to {new_commit} — restart Offcord to apply");
+            state.status_hint = format!("Updated to {to_label} — restart Offcord to apply");
             state.notifications.push("UPDATE", msg, false);
+            show_popup(
+                state,
+                UpdatePopup {
+                    status: UpdatePopupStatus::Updated,
+                    title: "OFFCORD UPDATED".to_string(),
+                    current_version: from_label,
+                    target_version: Some(to_label),
+                    message: detail,
+                    detail: Some(format!("Method: {method}")),
+                },
+            );
         }
-        UpdateOutcome::UpToDate { commit } => {
+        UpdateOutcome::Available {
+            current_version,
+            latest_version,
+            hint,
+        } => {
+            let msg = format!(
+                "Update available: v{current_version} → v{latest_version}. {hint}"
+            );
+            state.push_notice("INFO", msg.clone());
+            state.status_hint = format!("Update available: v{latest_version}");
+            state.notifications.push("UPDATE", msg, false);
+            show_popup(
+                state,
+                UpdatePopup {
+                    status: UpdatePopupStatus::Available,
+                    title: "UPDATE AVAILABLE".to_string(),
+                    current_version: format!("v{current_version}"),
+                    target_version: Some(format!("v{latest_version}")),
+                    message: "A newer version of Offcord is available on PyPI, but automatic upgrade could not complete.".to_string(),
+                    detail: Some(hint),
+                },
+            );
+        }
+        UpdateOutcome::UpToDate { detail } => {
             if manual {
-                state.push_notice("OK", format!("Offcord is up to date ({commit})."));
-                state.status_hint = format!("Up to date ({commit})");
+                state.push_notice("OK", format!("Offcord is up to date ({detail})."));
+                state.status_hint = format!("Up to date ({detail})");
+                show_popup(
+                    state,
+                    UpdatePopup {
+                        status: UpdatePopupStatus::UpToDate,
+                        title: "UP TO DATE".to_string(),
+                        current_version: detail,
+                        target_version: None,
+                        message: "You are already running the latest version of Offcord.".to_string(),
+                        detail: None,
+                    },
+                );
             }
         }
         UpdateOutcome::Skipped { reason } => {
             if manual {
                 state.push_notice("INFO", format!("Update skipped: {reason}"));
                 state.status_hint = format!("Update skipped: {reason}");
+                show_popup(
+                    state,
+                    UpdatePopup {
+                        status: UpdatePopupStatus::UpToDate,
+                        title: "UPDATE CHECK SKIPPED".to_string(),
+                        current_version: format!("v{APP_VERSION}"),
+                        target_version: None,
+                        message: reason,
+                        detail: None,
+                    },
+                );
             }
         }
         UpdateOutcome::Failed { error } => {
             if manual {
                 state.push_notice("ERR", format!("Update failed: {error}"));
                 state.status_hint = "Update check failed (see • status)".to_string();
+                show_popup(
+                    state,
+                    UpdatePopup {
+                        status: UpdatePopupStatus::Error,
+                        title: "UPDATE FAILED".to_string(),
+                        current_version: format!("v{APP_VERSION}"),
+                        target_version: None,
+                        message: error,
+                        detail: Some("Try manually: pipx upgrade offcord".to_string()),
+                    },
+                );
             }
         }
     }
@@ -277,6 +363,13 @@ async fn handle_key_event(
         } else {
             // Reload active conversation so messages received during Phoenix show immediately.
             state.reload_current_conversation();
+            // Surface any update popup that arrived silently while Phoenix Mode was active.
+            if state.pending_update_popup {
+                state.pending_update_popup = false;
+                if state.update_popup.is_some() {
+                    state.overlay = OverlayView::Update;
+                }
+            }
         }
         return Ok(());
     }
@@ -360,6 +453,10 @@ async fn handle_key_event(
             }
         }
         KeyCode::Enter => {
+            if state.overlay == OverlayView::Update {
+                state.overlay = OverlayView::None;
+                return Ok(());
+            }
             if state.last_typing_sent.is_some() {
                 send_typing_signal(state, false, net_cmd).await;
             }

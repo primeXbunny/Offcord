@@ -107,3 +107,36 @@ fn phoenix_renders_cleanly_on_small_terminal_resize() {
         term.draw(|f| render_app(f, &state)).unwrap();
     }
 }
+
+#[test]
+fn update_popup_renders_in_normal_mode_and_stays_hidden_in_phoenix() {
+    use offcord::app::state::{OverlayView, UpdatePopup, UpdatePopupStatus};
+
+    let cfg = AppConfig::default();
+    let storage = Storage::open_in_memory().unwrap();
+    let id = LocalIdentity::generate("Bunny".into(), "host".into());
+    let mut state = AppState::new(cfg, id, storage);
+    state.update_popup = Some(UpdatePopup {
+        status: UpdatePopupStatus::Updated,
+        title: "OFFCORD UPDATED".into(),
+        current_version: "v0.1.1".into(),
+        target_version: Some("v0.1.2".into()),
+        message: "Upgraded Offcord v0.1.1 → v0.1.2 via pipx.".into(),
+        detail: Some("Method: pipx upgrade offcord".into()),
+    });
+    state.overlay = OverlayView::Update;
+
+    let backend = TestBackend::new(100, 30);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| render_app(f, &state)).unwrap();
+    let normal = buffer_text(&term);
+    assert!(normal.contains("OFFCORD UPDATED"));
+    assert!(normal.contains("v0.1.1"));
+    assert!(normal.contains("v0.1.2"));
+
+    state.phoenix.enter(Some(PhoenixTheme::Monitor));
+    term.draw(|f| render_app(f, &state)).unwrap();
+    let decoy = buffer_text(&term);
+    assert!(!decoy.contains("OFFCORD UPDATED"));
+    assert!(!decoy.contains("pipx"));
+}

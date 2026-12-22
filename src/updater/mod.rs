@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -5,19 +6,37 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+use crate::config::APP_VERSION;
+
 const GIT_TIMEOUT: Duration = Duration::from_secs(12);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(180);
+const PYPI_JSON_URL: &str = "https://pypi.org/pypi/offcord/json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallKind {
+    GitCheckout(PathBuf),
+    Pipx,
+    PipVenv(PathBuf),
+    PipSystem,
+}
 
 #[derive(Debug, Clone)]
 pub enum UpdateOutcome {
     UpToDate {
-        commit: String,
+        detail: String,
     },
     Updated {
-        old_commit: String,
-        new_commit: String,
-        commits: usize,
+        from_label: String,
+        to_label: String,
+        method: String,
+        detail: String,
         rebuilt_path: Option<PathBuf>,
+    },
+    Available {
+        current_version: String,
+        latest_version: String,
+        hint: String,
     },
     Skipped {
         reason: String,
@@ -43,6 +62,39 @@ pub fn detect_repo_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Determine how the currently running Offcord binary was installed.
+pub fn detect_install_kind(explicit_repo: Option<PathBuf>) -> InstallKind {
+    if let Some(repo) = explicit_repo.or_else(detect_repo_dir) {
+        return InstallKind::GitCheckout(repo);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
+        return classify_exe_path(&canonical);
+    }
+    InstallKind::PipSystem
+}
+
+/// Classify a non-git executable path as pipx, virtualenv, or system pip.
+pub fn classify_exe_path(exe_path: &Path) -> InstallKind {
+    let normalized = exe_path.to_string_lossy().replace('\\', "/").to_lowercase();
+    if normalized.contains("/pipx/venvs/offcord/") {
+        return InstallKind::Pipx;
+    }
+    if let Some(bin_dir) = exe_path.parent() {
+        if let Some(venv_root) = bin_dir.parent() {
+            if venv_root.join("pyvenv.cfg").exists() {
+                for name in ["python3", "python"] {
+                    let candidate = bin_dir.join(name);
+                    if candidate.exists() {
+                        return InstallKind::PipVenv(candidate);
+                    }
+                }
+            }
+        }
+    }
+    InstallKind::PipSystem
 }
 
 /// Walk up from `<repo>/target/(release|debug)/offcord` to find `<repo>`.
@@ -79,17 +131,175 @@ pub fn parse_short_sha(sha: &str) -> String {
     sha.trim().chars().take(7).collect()
 }
 
-/// Check GitHub (`origin`) for new commits, fast-forward pull if clean, and rebuild
-/// the release binary without touching stdout/stderr (safe inside the TUI).
+/// Parse a `major.minor.patch` version string (stripping optional leading `v` or prerelease suffix).
+pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = version.trim().trim_start_matches(['v', 'V']);
+    let core = cleaned.split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn compare_semver(current: &str, latest: &str) -> Option<Ordering> {
+    Some(parse_semver(current)?.cmp(&parse_semver(latest)?))
+}
+
+/// Extract `info.version` from PyPI's JSON API response.
+pub fn parse_pypi_latest_version(json_body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json_body).ok()?;
+    value
+        .get("info")?
+        .get("version")?
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Check for updates using GitHub (for git checkouts) or PyPI (for pipx/pip installs),
+/// and automatically upgrade when a newer version is available.
 pub async fn check_and_update(explicit_repo: Option<PathBuf>) -> UpdateOutcome {
-    let Some(repo_dir) = explicit_repo.or_else(detect_repo_dir) else {
-        return UpdateOutcome::Skipped {
-            reason: "not running from an Offcord git checkout".to_string(),
+    match detect_install_kind(explicit_repo) {
+        InstallKind::GitCheckout(repo_dir) => check_and_update_git(&repo_dir).await,
+        kind => check_and_update_pypi(&kind).await,
+    }
+}
+
+async fn check_and_update_pypi(kind: &InstallKind) -> UpdateOutcome {
+    let body = match fetch_pypi_json().await {
+        Ok(b) => b,
+        Err(e) => {
+            debug!(error = %e, "PyPI update check skipped (likely offline)");
+            return UpdateOutcome::Skipped {
+                reason: format!("could not reach PyPI ({e})"),
+            };
+        }
+    };
+
+    let Some(latest) = parse_pypi_latest_version(&body) else {
+        return UpdateOutcome::Failed {
+            error: "unexpected response from PyPI".to_string(),
         };
     };
 
+    let current = APP_VERSION;
+    let is_newer = match compare_semver(current, &latest) {
+        Some(Ordering::Less) => true,
+        Some(_) => false,
+        None => latest != current,
+    };
+
+    if !is_newer {
+        return UpdateOutcome::UpToDate {
+            detail: format!("v{current} (latest on PyPI)"),
+        };
+    }
+
+    info!(current = %current, latest = %latest, install = ?kind, "newer Offcord version available on PyPI");
+
+    match kind {
+        InstallKind::Pipx => {
+            match run_command("pipx", &["upgrade", "offcord"], BUILD_TIMEOUT).await {
+                Ok(_) => UpdateOutcome::Updated {
+                    from_label: format!("v{current}"),
+                    to_label: format!("v{latest}"),
+                    method: "pipx upgrade offcord".to_string(),
+                    detail: format!("Upgraded Offcord v{current} → v{latest} via pipx."),
+                    rebuilt_path: None,
+                },
+                Err(e) => {
+                    warn!(error = %e, "pipx auto-upgrade failed");
+                    UpdateOutcome::Available {
+                        current_version: current.to_string(),
+                        latest_version: latest,
+                        hint: "Run: pipx upgrade offcord".to_string(),
+                    }
+                }
+            }
+        }
+        InstallKind::PipVenv(python_exe) => {
+            let py = python_exe.to_string_lossy().to_string();
+            match run_command(
+                &py,
+                &["-m", "pip", "install", "--upgrade", "--quiet", "offcord"],
+                BUILD_TIMEOUT,
+            )
+            .await
+            {
+                Ok(_) => UpdateOutcome::Updated {
+                    from_label: format!("v{current}"),
+                    to_label: format!("v{latest}"),
+                    method: "pip install --upgrade offcord".to_string(),
+                    detail: format!("Upgraded Offcord v{current} → v{latest} in virtualenv."),
+                    rebuilt_path: None,
+                },
+                Err(e) => {
+                    warn!(error = %e, "venv pip auto-upgrade failed");
+                    UpdateOutcome::Available {
+                        current_version: current.to_string(),
+                        latest_version: latest,
+                        hint: format!("Run: {} -m pip install --upgrade offcord", py),
+                    }
+                }
+            }
+        }
+        InstallKind::PipSystem => {
+            match run_command(
+                "pip",
+                &["install", "--user", "--upgrade", "--quiet", "offcord"],
+                BUILD_TIMEOUT,
+            )
+            .await
+            {
+                Ok(_) => UpdateOutcome::Updated {
+                    from_label: format!("v{current}"),
+                    to_label: format!("v{latest}"),
+                    method: "pip install --user --upgrade offcord".to_string(),
+                    detail: format!("Upgraded Offcord v{current} → v{latest} via pip."),
+                    rebuilt_path: None,
+                },
+                Err(e) => {
+                    let hint = if e.contains("externally-managed-environment") {
+                        "Run: pip install --user --break-system-packages --upgrade offcord  (or use pipx upgrade offcord)"
+                    } else {
+                        "Run: pipx upgrade offcord  (or pip install --user --upgrade offcord)"
+                    };
+                    warn!(error = %e, "pip auto-upgrade skipped");
+                    UpdateOutcome::Available {
+                        current_version: current.to_string(),
+                        latest_version: latest,
+                        hint: hint.to_string(),
+                    }
+                }
+            }
+        }
+        InstallKind::GitCheckout(_) => unreachable!(),
+    }
+}
+
+async fn fetch_pypi_json() -> Result<String, String> {
+    if let Ok(out) = run_command(
+        "curl",
+        &["-fsSL", "--max-time", "6", PYPI_JSON_URL],
+        HTTP_TIMEOUT,
+    )
+    .await
+    {
+        return Ok(out);
+    }
+
+    let script = format!(
+        "import urllib.request; print(urllib.request.urlopen('{PYPI_JSON_URL}', timeout=6).read().decode())"
+    );
+    run_command("python3", &["-c", &script], HTTP_TIMEOUT).await
+}
+
+/// Check GitHub (`origin`) for new commits, fast-forward pull if clean, and rebuild
+/// the release binary without touching stdout/stderr (safe inside the TUI).
+async fn check_and_update_git(repo_dir: &Path) -> UpdateOutcome {
     // Refuse to overwrite uncommitted tracked changes (untracked files like archives are ignored).
-    let status = match run_git(&repo_dir, &["status", "--porcelain", "--untracked-files=no"]).await
+    let status = match run_git(repo_dir, &["status", "--porcelain", "--untracked-files=no"]).await
     {
         Ok(s) => s,
         Err(e) => {
@@ -105,7 +315,7 @@ pub async fn check_and_update(explicit_repo: Option<PathBuf>) -> UpdateOutcome {
     }
 
     // Ensure `origin` remote exists.
-    if run_git(&repo_dir, &["remote", "get-url", "origin"])
+    if run_git(repo_dir, &["remote", "get-url", "origin"])
         .await
         .is_err()
     {
@@ -114,7 +324,7 @@ pub async fn check_and_update(explicit_repo: Option<PathBuf>) -> UpdateOutcome {
         };
     }
 
-    let branch = match run_git(&repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
+    let branch = match run_git(repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
         Ok(b) => b.trim().to_string(),
         Err(e) => return UpdateOutcome::Failed { error: e },
     };
@@ -124,14 +334,14 @@ pub async fn check_and_update(explicit_repo: Option<PathBuf>) -> UpdateOutcome {
         };
     }
 
-    let old_full = match run_git(&repo_dir, &["rev-parse", "HEAD"]).await {
+    let old_full = match run_git(repo_dir, &["rev-parse", "HEAD"]).await {
         Ok(s) => s.trim().to_string(),
         Err(e) => return UpdateOutcome::Failed { error: e },
     };
     let old_short = parse_short_sha(&old_full);
 
     // Non-blocking fetch from GitHub; fails quickly when offline.
-    if let Err(e) = run_git(&repo_dir, &["fetch", "--quiet", "origin", &branch]).await {
+    if let Err(e) = run_git(repo_dir, &["fetch", "--quiet", "origin", &branch]).await {
         debug!(error = %e, "auto-update fetch skipped (likely offline)");
         return UpdateOutcome::Skipped {
             reason: format!("could not reach GitHub ({e})"),
@@ -139,19 +349,21 @@ pub async fn check_and_update(explicit_repo: Option<PathBuf>) -> UpdateOutcome {
     }
 
     let remote_ref = format!("origin/{branch}");
-    let remote_full = match run_git(&repo_dir, &["rev-parse", &remote_ref]).await {
+    let remote_full = match run_git(repo_dir, &["rev-parse", &remote_ref]).await {
         Ok(s) => s.trim().to_string(),
         Err(e) => return UpdateOutcome::Failed { error: e },
     };
     let new_short = parse_short_sha(&remote_full);
 
     if old_full == remote_full {
-        return UpdateOutcome::UpToDate { commit: old_short };
+        return UpdateOutcome::UpToDate {
+            detail: format!("v{APP_VERSION} ({old_short})"),
+        };
     }
 
     // Only pull when `HEAD` can fast-forward cleanly to `origin/<branch>`.
     if run_git(
-        &repo_dir,
+        repo_dir,
         &["merge-base", "--is-ancestor", "HEAD", &remote_ref],
     )
     .await
@@ -163,7 +375,7 @@ pub async fn check_and_update(explicit_repo: Option<PathBuf>) -> UpdateOutcome {
     }
 
     let count_str = run_git(
-        &repo_dir,
+        repo_dir,
         &["rev-list", "--count", &format!("HEAD..{remote_ref}")],
     )
     .await
@@ -171,14 +383,14 @@ pub async fn check_and_update(explicit_repo: Option<PathBuf>) -> UpdateOutcome {
     let commits = count_str.trim().parse::<usize>().unwrap_or(1);
 
     info!(branch = %branch, old = %old_short, new = %new_short, commits, "pulling Offcord update from GitHub");
-    if let Err(e) = run_git(&repo_dir, &["pull", "--ff-only", "origin", &branch]).await {
+    if let Err(e) = run_git(repo_dir, &["pull", "--ff-only", "origin", &branch]).await {
         return UpdateOutcome::Failed {
             error: format!("git pull failed: {e}"),
         };
     }
 
     info!("rebuilding Offcord release binary");
-    if let Err(e) = run_cargo_build_release(&repo_dir).await {
+    if let Err(e) = run_cargo_build_release(repo_dir).await {
         warn!(error = %e, "auto-update rebuild failed");
         return UpdateOutcome::Failed {
             error: format!("pulled {old_short} → {new_short}, but rebuild failed: {e}"),
@@ -194,9 +406,10 @@ pub async fn check_and_update(explicit_repo: Option<PathBuf>) -> UpdateOutcome {
     };
 
     UpdateOutcome::Updated {
-        old_commit: old_short,
-        new_commit: new_short,
-        commits,
+        from_label: old_short,
+        to_label: new_short,
+        method: "git pull + cargo build --release".to_string(),
+        detail: format!("Pulled {commits} commit(s) and rebuilt release binary."),
         rebuilt_path,
     }
 }
@@ -232,6 +445,33 @@ fn maybe_replace_installed_exe(built_bin: &Path) {
         }
     } else {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+async fn run_command(program: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+        .env("NO_COLOR", "1")
+        .env("LC_ALL", "C")
+        .kill_on_drop(true);
+
+    let output = timeout(limit, cmd.output())
+        .await
+        .map_err(|_| "timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        Err(if msg.is_empty() {
+            format!("exit {}", output.status)
+        } else {
+            msg
+        })
     }
 }
 
@@ -320,5 +560,35 @@ mod tests {
         assert!(!is_offcord_git_repo(dir.path()));
         let bin = Path::new("/usr/local/bin/offcord");
         assert_eq!(find_repo_from_exe_path(bin), None);
+    }
+
+    #[test]
+    fn semver_comparison_handles_multi_digit_versions() {
+        assert_eq!(compare_semver("0.1.9", "0.1.10"), Some(Ordering::Less));
+        assert_eq!(compare_semver("v0.2.0", "0.1.9"), Some(Ordering::Greater));
+        assert_eq!(compare_semver("0.1.1", "0.1.1"), Some(Ordering::Equal));
+        assert_eq!(compare_semver("0.1.1", "0.1.2-rc1"), Some(Ordering::Less));
+    }
+
+    #[test]
+    fn extracts_pypi_version_from_json() {
+        let sample = r#"{"info":{"name":"offcord","version":"0.2.3"}}"#;
+        assert_eq!(parse_pypi_latest_version(sample), Some("0.2.3".to_string()));
+        assert_eq!(parse_pypi_latest_version("{}"), None);
+    }
+
+    #[test]
+    fn classifies_pipx_and_venv_install_kinds() {
+        let pipx_path = Path::new("/home/bunny/.local/share/pipx/venvs/offcord/bin/offcord");
+        assert_eq!(classify_exe_path(pipx_path), InstallKind::Pipx);
+
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let py = bin.join("python3");
+        std::fs::write(&py, "").unwrap();
+        let exe = bin.join("offcord");
+        assert_eq!(classify_exe_path(&exe), InstallKind::PipVenv(py));
     }
 }

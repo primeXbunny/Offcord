@@ -1005,7 +1005,7 @@ async fn handle_slash_command(
         }
         "/update" => {
             state.request_manual_update = true;
-            state.status_hint = "Checking GitHub for Offcord updates...".to_string();
+            state.status_hint = "Checking PyPI/GitHub for Offcord updates...".to_string();
         }
         "/phoenix" => {
             let theme = if arg1.is_empty() {

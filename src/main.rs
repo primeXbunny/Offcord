@@ -126,22 +126,32 @@ async fn main() -> Result<()> {
             run_cli_drop(cfg, &data_dir, cli.passphrase.as_deref(), &file, &connect).await
         }
         Some(Commands::Update) => {
-            println!("Checking GitHub for Offcord updates...");
+            println!("Checking for Offcord updates...");
             match check_and_update(None).await {
-                UpdateOutcome::UpToDate { commit } => {
-                    println!("Offcord is already up to date ({commit}).");
+                UpdateOutcome::UpToDate { detail } => {
+                    println!("Offcord is already up to date ({detail}).");
                 }
                 UpdateOutcome::Updated {
-                    old_commit,
-                    new_commit,
-                    commits,
+                    from_label,
+                    to_label,
+                    method,
+                    detail,
                     rebuilt_path,
                 } => {
                     let path_note = rebuilt_path
                         .map(|p| format!(" ({})", p.display()))
                         .unwrap_or_default();
                     println!(
-                        "Updated Offcord: {old_commit} → {new_commit} ({commits} new commit(s)) and rebuilt{path_note}."
+                        "Updated Offcord: {from_label} → {to_label} via {method}{path_note}. {detail}"
+                    );
+                }
+                UpdateOutcome::Available {
+                    current_version,
+                    latest_version,
+                    hint,
+                } => {
+                    println!(
+                        "Update available: v{current_version} → v{latest_version}. {hint}"
                     );
                 }
                 UpdateOutcome::Skipped { reason } => {

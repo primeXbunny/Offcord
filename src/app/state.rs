@@ -26,6 +26,26 @@ pub enum OverlayView {
     None,
     Help,
     Settings,
+    Update,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePopupStatus {
+    Checking,
+    Updated,
+    Available,
+    UpToDate,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdatePopup {
+    pub status: UpdatePopupStatus,
+    pub title: String,
+    pub current_version: String,
+    pub target_version: Option<String>,
+    pub message: String,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,8 +91,12 @@ pub struct AppState {
     pub last_typing_sent: Option<(SelectedConversation, Instant)>,
     /// When set, the next Enter creates a room with this name using the typed secret code.
     pub pending_room_create: Option<String>,
-    /// Set by `/update` to trigger an immediate background GitHub update check.
+    /// Set by `/update` to trigger an immediate background update check.
     pub request_manual_update: bool,
+    /// Active update popup content (shown when `overlay == OverlayView::Update`).
+    pub update_popup: Option<UpdatePopup>,
+    /// True if an update popup arrived while Phoenix Mode was active (deferred until exit).
+    pub pending_update_popup: bool,
 
     pub selected: SelectedConversation,
     pub messages: Vec<StoredMessage>,
@@ -160,6 +184,8 @@ impl AppState {
             last_typing_sent: None,
             pending_room_create: None,
             request_manual_update: false,
+            update_popup: None,
+            pending_update_popup: false,
             selected: SelectedConversation::Room(GLOBAL_ROOM_ID),
             messages: Vec::new(),
             system_notices: Vec::new(),

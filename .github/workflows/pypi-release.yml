@@ -2,6 +2,8 @@ name: PyPI Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -15,9 +17,52 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pypi-release
+  cancel-in-progress: false
+
 jobs:
+  check-version:
+    name: Check if version is new on PyPI
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      should_publish: ${{ steps.check.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare Cargo.toml version against PyPI
+        id: check
+        run: |
+          CARGO_VER="$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")"
+          echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            echo "Tag: ${TAG_VER}, Cargo.toml: ${CARGO_VER}"
+            if [ "${TAG_VER}" != "${CARGO_VER}" ]; then
+              echo "::error::Git tag v${TAG_VER} does not match Cargo.toml version ${CARGO_VER}"
+              exit 1
+            fi
+          fi
+
+          STATUS="$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/offcord/${CARGO_VER}/json")"
+          echo "PyPI status for offcord==${CARGO_VER}: HTTP ${STATUS}"
+          if [ "${STATUS}" = "404" ]; then
+            echo "New version ${CARGO_VER} detected — will build and publish to PyPI."
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          elif [ "${STATUS}" = "200" ]; then
+            echo "Version ${CARGO_VER} is already published on PyPI — skipping publish."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unexpected HTTP ${STATUS} checking PyPI for offcord==${CARGO_VER}"
+            exit 1
+          fi
+
   build-wheels:
     name: Build wheel (linux ${{ matrix.target }})
+    needs: check-version
+    if: needs.check-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -27,17 +72,6 @@ jobs:
           - aarch64
     steps:
       - uses: actions/checkout@v4
-
-      - name: Verify tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          TAG_VER="${GITHUB_REF_NAME#v}"
-          CARGO_VER="$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")"
-          echo "Tag: ${TAG_VER}, Cargo.toml: ${CARGO_VER}"
-          if [ "${TAG_VER}" != "${CARGO_VER}" ]; then
-            echo "::error::Git tag v${TAG_VER} does not match Cargo.toml version ${CARGO_VER}"
-            exit 1
-          fi
 
       - name: Build wheel
         uses: PyO3/maturin-action@v1
@@ -62,6 +96,8 @@ jobs:
 
   build-sdist:
     name: Build source distribution
+    needs: check-version
+    if: needs.check-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,8 +116,8 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: [build-wheels, build-sdist]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    needs: [check-version, build-wheels, build-sdist]
+    if: needs.check-version.outputs.should_publish == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-latest
     environment:
       name: pypi
