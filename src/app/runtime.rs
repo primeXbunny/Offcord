@@ -34,7 +34,7 @@ use crate::transfer::TransferState;
 use crate::ui::{
     play_splash, prompt_first_run_username, render_app, OnboardingExit, SplashExit, TerminalGuard,
 };
-use crate::updater::{check_and_update, UpdateOutcome};
+use crate::updater::{check_and_update, is_recent_restart_ts, UpdateOutcome};
 
 pub async fn run_tui(
     mut config: AppConfig,
@@ -162,11 +162,25 @@ pub async fn run_tui(
         let tx = update_tx.clone();
         let bg_cancel = cancel.clone();
         let interval = Duration::from_secs(config.update.check_interval_mins.max(5) * 60);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let just_restarted = std::env::var("OFFCORD_JUST_UPDATED_AT")
+            .ok()
+            .map(|v| is_recent_restart_ts(&v, now_secs, 180))
+            .unwrap_or(false);
         tokio::spawn(async move {
-            // Brief delay so startup & LAN discovery are never slowed down.
+            // If we just auto-restarted from an update, wait the full interval before checking
+            // again so an infinite restart loop is impossible even with stale caches/symlinks.
+            let initial_delay = if just_restarted {
+                interval
+            } else {
+                Duration::from_secs(3)
+            };
             tokio::select! {
                 _ = bg_cancel.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = tokio::time::sleep(initial_delay) => {}
             }
             loop {
                 let outcome = check_and_update(None).await;
@@ -362,16 +376,27 @@ pub async fn run_tui(
 fn exec_restart(rebuilt_path: Option<&Path>) -> Result<()> {
     let exe_path = resolve_restart_binary(rebuilt_path);
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .to_string();
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(&exe_path).args(&args).exec();
+        let err = std::process::Command::new(&exe_path)
+            .args(&args)
+            .env("OFFCORD_JUST_UPDATED_AT", &now_secs)
+            .exec();
         anyhow::bail!("failed to restart {}: {err}", exe_path.display());
     }
     #[cfg(not(unix))]
     {
-        std::process::Command::new(&exe_path).args(&args).spawn()?;
+        std::process::Command::new(&exe_path)
+            .args(&args)
+            .env("OFFCORD_JUST_UPDATED_AT", &now_secs)
+            .spawn()?;
         Ok(())
     }
 }

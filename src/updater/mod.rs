@@ -47,8 +47,9 @@ pub enum UpdateOutcome {
 }
 
 /// Detect the Offcord git repository directory from the running executable path
-/// (supports running `./target/release/offcord` directly or via a symlink into it),
-/// falling back to the current working directory if it is an Offcord git checkout.
+/// (supports running `./target/release/offcord` directly or via a symlink into it).
+/// Deliberately does NOT fall back to `cwd` so running a `pipx`/`pip` binary from inside
+/// a cloned Offcord directory never hijacks the install method or causes restart loops.
 pub fn detect_repo_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -56,24 +57,45 @@ pub fn detect_repo_dir() -> Option<PathBuf> {
             return Some(repo);
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        if is_offcord_git_repo(&cwd) {
-            return Some(cwd);
-        }
-    }
     None
 }
 
 /// Determine how the currently running Offcord binary was installed.
 pub fn detect_install_kind(explicit_repo: Option<PathBuf>) -> InstallKind {
-    if let Some(repo) = explicit_repo.or_else(detect_repo_dir) {
+    if let Some(repo) = explicit_repo {
         return InstallKind::GitCheckout(repo);
     }
     if let Ok(exe) = std::env::current_exe() {
         let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(repo) = find_repo_from_exe_path(&canonical) {
+            return InstallKind::GitCheckout(repo);
+        }
         return classify_exe_path(&canonical);
     }
     InstallKind::PipSystem
+}
+
+/// Returns true if an installed executable actually reports a version newer than `current`.
+pub fn cli_version_is_newer(version_output: &str, current: &str) -> bool {
+    let Some(token) = version_output.split_whitespace().last() else {
+        return false;
+    };
+    matches!(compare_semver(current, token), Some(Ordering::Less))
+}
+
+/// Returns true if a restart timestamp (unix seconds) is within the anti-loop cooldown window.
+pub fn is_recent_restart_ts(ts_str: &str, now_secs: u64, cooldown_secs: u64) -> bool {
+    let Ok(ts) = ts_str.trim().parse::<u64>() else {
+        return false;
+    };
+    now_secs.saturating_sub(ts) < cooldown_secs
+}
+
+async fn verify_upgraded_binary(bin: &str, current: &str) -> bool {
+    match run_command(bin, &["--version"], Duration::from_secs(5)).await {
+        Ok(out) => cli_version_is_newer(&out, current),
+        Err(_) => false,
+    }
 }
 
 /// Classify a non-git executable path as pipx, virtualenv, or system pip.
@@ -201,13 +223,37 @@ async fn check_and_update_pypi(kind: &InstallKind) -> UpdateOutcome {
     match kind {
         InstallKind::Pipx => {
             match run_command("pipx", &["upgrade", "offcord"], BUILD_TIMEOUT).await {
-                Ok(_) => UpdateOutcome::Updated {
-                    from_label: format!("v{current}"),
-                    to_label: format!("v{latest}"),
-                    method: "pipx upgrade offcord".to_string(),
-                    detail: format!("Upgraded Offcord v{current} → v{latest} via pipx."),
-                    rebuilt_path: None,
-                },
+                Ok(out) => {
+                    let lower = out.to_lowercase();
+                    let unchanged = lower.contains("already at latest version")
+                        || lower.contains("no packages upgraded");
+                    let bin_path = std::env::current_exe()
+                        .ok()
+                        .map(|p| {
+                            let s = p.to_string_lossy();
+                            s.strip_suffix(" (deleted)")
+                                .map(str::to_string)
+                                .unwrap_or_else(|| s.into_owned())
+                        })
+                        .unwrap_or_else(|| "offcord".to_string());
+                    if unchanged || !verify_upgraded_binary(&bin_path, current).await {
+                        warn!(output = %out.trim(), bin = %bin_path, "pipx reported success but active binary version did not advance");
+                        return UpdateOutcome::Available {
+                            current_version: current.to_string(),
+                            latest_version: latest,
+                            hint: format!(
+                                "Binary on disk is still v{current}. Close Offcord and run: pipx upgrade offcord"
+                            ),
+                        };
+                    }
+                    UpdateOutcome::Updated {
+                        from_label: format!("v{current}"),
+                        to_label: format!("v{latest}"),
+                        method: "pipx upgrade offcord".to_string(),
+                        detail: format!("Upgraded Offcord v{current} → v{latest} via pipx."),
+                        rebuilt_path: None,
+                    }
+                }
                 Err(e) => {
                     warn!(error = %e, "pipx auto-upgrade failed");
                     UpdateOutcome::Available {
@@ -227,13 +273,26 @@ async fn check_and_update_pypi(kind: &InstallKind) -> UpdateOutcome {
             )
             .await
             {
-                Ok(_) => UpdateOutcome::Updated {
-                    from_label: format!("v{current}"),
-                    to_label: format!("v{latest}"),
-                    method: "pip install --upgrade offcord".to_string(),
-                    detail: format!("Upgraded Offcord v{current} → v{latest} in virtualenv."),
-                    rebuilt_path: None,
-                },
+                Ok(_) => {
+                    let bin_path = python_exe
+                        .parent()
+                        .map(|d| d.join("offcord").to_string_lossy().to_string())
+                        .unwrap_or_else(|| "offcord".to_string());
+                    if !verify_upgraded_binary(&bin_path, current).await {
+                        return UpdateOutcome::Available {
+                            current_version: current.to_string(),
+                            latest_version: latest,
+                            hint: format!("Run: {py} -m pip install --upgrade offcord"),
+                        };
+                    }
+                    UpdateOutcome::Updated {
+                        from_label: format!("v{current}"),
+                        to_label: format!("v{latest}"),
+                        method: "pip install --upgrade offcord".to_string(),
+                        detail: format!("Upgraded Offcord v{current} → v{latest} in virtualenv."),
+                        rebuilt_path: None,
+                    }
+                }
                 Err(e) => {
                     warn!(error = %e, "venv pip auto-upgrade failed");
                     UpdateOutcome::Available {
@@ -252,13 +311,23 @@ async fn check_and_update_pypi(kind: &InstallKind) -> UpdateOutcome {
             )
             .await
             {
-                Ok(_) => UpdateOutcome::Updated {
-                    from_label: format!("v{current}"),
-                    to_label: format!("v{latest}"),
-                    method: "pip install --user --upgrade offcord".to_string(),
-                    detail: format!("Upgraded Offcord v{current} → v{latest} via pip."),
-                    rebuilt_path: None,
-                },
+                Ok(_) => {
+                    if !verify_upgraded_binary("offcord", current).await {
+                        return UpdateOutcome::Available {
+                            current_version: current.to_string(),
+                            latest_version: latest,
+                            hint: "Run: pipx upgrade offcord  (or pip install --user --upgrade offcord)"
+                                .to_string(),
+                        };
+                    }
+                    UpdateOutcome::Updated {
+                        from_label: format!("v{current}"),
+                        to_label: format!("v{latest}"),
+                        method: "pip install --user --upgrade offcord".to_string(),
+                        detail: format!("Upgraded Offcord v{current} → v{latest} via pip."),
+                        rebuilt_path: None,
+                    }
+                }
                 Err(e) => {
                     let hint = if e.contains("externally-managed-environment") {
                         "Run: pip install --user --break-system-packages --upgrade offcord  (or use pipx upgrade offcord)"
@@ -279,9 +348,21 @@ async fn check_and_update_pypi(kind: &InstallKind) -> UpdateOutcome {
 }
 
 async fn fetch_pypi_json() -> Result<String, String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let url = format!("{PYPI_JSON_URL}?t={ts}");
     if let Ok(out) = run_command(
         "curl",
-        &["-fsSL", "--max-time", "6", PYPI_JSON_URL],
+        &[
+            "-fsSL",
+            "--max-time",
+            "6",
+            "-H",
+            "Cache-Control: no-cache",
+            &url,
+        ],
         HTTP_TIMEOUT,
     )
     .await
@@ -290,7 +371,7 @@ async fn fetch_pypi_json() -> Result<String, String> {
     }
 
     let script = format!(
-        "import urllib.request; print(urllib.request.urlopen('{PYPI_JSON_URL}', timeout=6).read().decode())"
+        "import urllib.request; r=urllib.request.Request('{url}', headers={{'Cache-Control':'no-cache'}}); print(urllib.request.urlopen(r, timeout=6).read().decode())"
     );
     run_command("python3", &["-c", &script], HTTP_TIMEOUT).await
 }
@@ -428,6 +509,10 @@ fn maybe_replace_installed_exe(built_bin: &Path) {
         return;
     };
     if exe_canon == built_canon {
+        return;
+    }
+    // Never overwrite a pipx or virtualenv binary with a local git build.
+    if matches!(classify_exe_path(&exe_canon), InstallKind::Pipx | InstallKind::PipVenv(_)) {
         return;
     }
     let Some(parent) = exe.parent() else {
@@ -590,5 +675,15 @@ mod tests {
         std::fs::write(&py, "").unwrap();
         let exe = bin.join("offcord");
         assert_eq!(classify_exe_path(&exe), InstallKind::PipVenv(py));
+    }
+
+    #[test]
+    fn cli_version_and_restart_cooldown_guards() {
+        assert!(cli_version_is_newer("offcord 0.1.9\n", "0.1.8"));
+        assert!(!cli_version_is_newer("offcord 0.1.8\n", "0.1.8"));
+        assert!(!cli_version_is_newer("offcord 0.1.7\n", "0.1.8"));
+        assert!(is_recent_restart_ts("1000", 1050, 180));
+        assert!(!is_recent_restart_ts("1000", 1200, 180));
+        assert!(!is_recent_restart_ts("bad", 1200, 180));
     }
 }
