@@ -1,3 +1,4 @@
+pub mod cmd_menu;
 pub mod normal;
 pub mod onboarding;
 pub mod renderer;

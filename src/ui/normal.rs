@@ -24,10 +24,18 @@ const TEXT: Color = Color::Rgb(226, 232, 240);
 const MUTED: Color = Color::Rgb(130, 142, 162);
 const BORDER: Color = Color::Rgb(46, 52, 70);
 
-pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
-    let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)), area);
+use crate::ui::cmd_menu;
 
+/// Interactive UI element hit-test result for terminal mouse clicks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickTarget {
+    SelectConversation(SelectedConversation),
+    CreateRoom,
+    ConnectDiscovered(uuid::Uuid),
+    CommandSuggestion(usize),
+}
+
+fn workspace_layout(area: Rect, state: &AppState) -> (Rect, Rect, Rect, Option<Rect>, Rect) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -36,34 +44,217 @@ pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
             Constraint::Length(1), // Status bar
         ])
         .split(area);
-
-    render_header(frame, outer[0], state);
-
     let wide_enough = area.width >= 96 && state.show_member_panel;
     let sidebar_w = if area.width < 68 { 16 } else { 24 };
-    let cols = if wide_enough {
-        Layout::default()
+    if wide_enough {
+        let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Length(sidebar_w),
                 Constraint::Min(30),
                 Constraint::Length(26),
             ])
-            .split(outer[1])
+            .split(outer[1]);
+        (outer[0], cols[0], cols[1], Some(cols[2]), outer[2])
     } else {
-        Layout::default()
+        let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(sidebar_w), Constraint::Min(24)])
-            .split(outer[1])
-    };
+            .split(outer[1]);
+        (outer[0], cols[0], cols[1], None, outer[2])
+    }
+}
 
-    render_sidebar(frame, cols[0], state);
-    render_center(frame, cols[1], state);
-    if wide_enough {
-        render_right_panel(frame, cols[2], state);
+fn center_chunks(center_area: Rect, state: &AppState) -> (Rect, Rect) {
+    let has_toast = state.notifications.latest().is_some();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(if has_toast {
+            vec![
+                Constraint::Min(5),
+                Constraint::Length(1),
+                Constraint::Length(3),
+            ]
+        } else {
+            vec![Constraint::Min(5), Constraint::Length(3)]
+        })
+        .split(center_area);
+    let composer_idx = if has_toast { 2 } else { 1 };
+    (chunks[0], chunks[composer_idx])
+}
+
+/// Returns true if `(col, row)` falls inside the scrollable chat message pane.
+pub fn is_in_chat_pane(area: Rect, state: &AppState, col: u16, row: u16) -> bool {
+    let (_, _, center, _, _) = workspace_layout(area, state);
+    let (msg_rect, _) = center_chunks(center, state);
+    col >= msg_rect.x
+        && col < msg_rect.x + msg_rect.width
+        && row >= msg_rect.y
+        && row < msg_rect.y + msg_rect.height
+}
+
+/// Hit-tests a left click at `(col, row)` against clickable sidebar items, members, and `/` popup.
+pub fn hit_test(area: Rect, state: &AppState, col: u16, row: u16) -> Option<ClickTarget> {
+    if state.overlay != OverlayView::None {
+        return None;
+    }
+    let (_, sidebar, center, right_panel, _) = workspace_layout(area, state);
+
+    // 1. Check floating `/` command autocomplete popup first (renders on top of chat pane).
+    if !state.cmd_menu_dismissed && state.pending_room_create.is_none() && !state.pending_room_name {
+        let matches = cmd_menu::matching_commands(&state.input);
+        let (_, composer_rect) = center_chunks(center, state);
+        if let Some((popup_rect, start, end)) =
+            cmd_menu::popup_layout(composer_rect, matches.len(), state.cmd_menu_selected)
+        {
+            if col >= popup_rect.x + 1
+                && col < popup_rect.x + popup_rect.width.saturating_sub(1)
+                && row >= popup_rect.y + 1
+                && row < popup_rect.y + popup_rect.height.saturating_sub(1)
+            {
+                let idx = start + (row - (popup_rect.y + 1)) as usize;
+                if idx < end {
+                    return Some(ClickTarget::CommandSuggestion(idx));
+                }
+            }
+        }
     }
 
-    render_status_bar(frame, outer[2], state);
+    // 2. Check left sidebar rows (matches `render_sidebar` line-for-line).
+    if col > sidebar.x
+        && col < sidebar.x + sidebar.width.saturating_sub(1)
+        && row > sidebar.y
+        && row < sidebar.y + sidebar.height.saturating_sub(1)
+    {
+        let mut r_idx: u16 = 0;
+        let click_row = row - (sidebar.y + 1);
+        r_idx += 1; // "WORKSPACE"
+        if click_row == r_idx {
+            return Some(ClickTarget::SelectConversation(SelectedConversation::SystemLog));
+        }
+        r_idx += 1; // "• status"
+        r_idx += 1; // blank
+        r_idx += 1; // "CHANNELS"
+        if click_row == r_idx {
+            return Some(ClickTarget::SelectConversation(SelectedConversation::Room(
+                GLOBAL_ROOM_ID,
+            )));
+        }
+        r_idx += 1; // "# global"
+        for room in state.rooms.list_rooms() {
+            if room.room_id == GLOBAL_ROOM_ID {
+                continue;
+            }
+            if click_row == r_idx {
+                return Some(ClickTarget::SelectConversation(SelectedConversation::Room(
+                    room.room_id,
+                )));
+            }
+            r_idx += 1;
+        }
+        if click_row == r_idx {
+            return Some(ClickTarget::CreateRoom);
+        }
+        r_idx += 1; // "+ Create Room"
+        r_idx += 1; // blank
+        r_idx += 1; // "DIRECT MSGS"
+        let peers = state.sorted_peers();
+        if peers.is_empty() {
+            r_idx += 1; // "scanning LAN..."
+        } else {
+            for p in peers {
+                if click_row == r_idx {
+                    return Some(ClickTarget::SelectConversation(
+                        SelectedConversation::DirectPeer(p.identity.installation_id),
+                    ));
+                }
+                r_idx += 1;
+            }
+        }
+        if !state.discovered.is_empty() {
+            r_idx += 1; // blank
+            r_idx += 1; // "DISCOVERED"
+            for d in state.discovered.values().take(6) {
+                if click_row == r_idx {
+                    return Some(ClickTarget::ConnectDiscovered(d.installation_id));
+                }
+                r_idx += 1;
+            }
+        }
+    }
+
+    // 3. Check right-hand MEMBERS panel rows (click any peer to open DM).
+    if let Some(rp) = right_panel {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(rp);
+        let mem = chunks[0];
+        if col > mem.x
+            && col < mem.x + mem.width.saturating_sub(1)
+            && row > mem.y
+            && row < mem.y + mem.height.saturating_sub(1)
+        {
+            let click_row = row - (mem.y + 1);
+            // Row 0 is "(you)".
+            if click_row >= 1 {
+                let idx = (click_row - 1) as usize;
+                match &state.selected {
+                    SelectedConversation::Room(rid) if *rid != GLOBAL_ROOM_ID => {
+                        if let Some(r) = state.rooms.get_room(*rid) {
+                            let mut non_self = r
+                                .members
+                                .iter()
+                                .filter(|m| m.peer_id != state.identity.installation_id);
+                            if let Some(m) = non_self.nth(idx) {
+                                return Some(ClickTarget::SelectConversation(
+                                    SelectedConversation::DirectPeer(m.peer_id),
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(p) = state.sorted_peers().get(idx) {
+                            return Some(ClickTarget::SelectConversation(
+                                SelectedConversation::DirectPeer(p.identity.installation_id),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)), area);
+
+    let (header_rect, sidebar_rect, center_rect, right_rect, status_rect) =
+        workspace_layout(area, state);
+
+    render_header(frame, header_rect, state);
+    render_sidebar(frame, sidebar_rect, state);
+    render_center(frame, center_rect, state);
+    if let Some(rp) = right_rect {
+        render_right_panel(frame, rp, state);
+    }
+    render_status_bar(frame, status_rect, state);
+
+    // Floating `/` command autocomplete popup (only when no modal overlay is active).
+    if state.overlay == OverlayView::None
+        && !state.cmd_menu_dismissed
+        && state.pending_room_create.is_none()
+        && !state.pending_room_name
+    {
+        let matches = cmd_menu::matching_commands(&state.input);
+        if !matches.is_empty() {
+            let (_, composer_rect) = center_chunks(center_rect, state);
+            cmd_menu::render_cmd_menu(frame, composer_rect, &matches, state.cmd_menu_selected);
+        }
+    }
 
     match state.overlay {
         OverlayView::Help => render_help_overlay(frame, area),
@@ -184,6 +375,10 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             style,
         ))));
     }
+    items.push(ListItem::new(Line::from(Span::styled(
+        "  + Create Room",
+        Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+    ))));
 
     // Direct Messages
     items.push(ListItem::new(Line::from("")));
@@ -447,10 +642,23 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Span::styled(masked, Style::default().fg(TEXT)),
             ])
         }
+    } else if state.pending_room_name {
+        let placeholder = "Enter new room name (Enter to continue, Esc to cancel)...";
+        if state.input.is_empty() {
+            Line::from(vec![
+                Span::styled("# ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+                Span::styled(placeholder, Style::default().fg(MUTED)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("# ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+                Span::styled(&state.input, Style::default().fg(TEXT)),
+            ])
+        }
     } else {
         let placeholder = match &state.selected {
-            SelectedConversation::SystemLog => "Type /help, /connect IP, /create room, or /room code...",
-            _ => "Type a message or /command (Enter to send)...",
+            SelectedConversation::SystemLog => "Type / for commands, /connect USER, or click sidebar...",
+            _ => "Type a message or / for commands (Enter to send)...",
         };
         if state.input.is_empty() {
             Line::from(vec![
@@ -466,6 +674,8 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     };
     let border_color = if state.pending_room_create.is_some() {
         AMBER
+    } else if state.pending_room_name {
+        CYAN
     } else {
         ACCENT
     };

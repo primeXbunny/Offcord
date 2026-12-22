@@ -178,3 +178,46 @@ fn connect_request_popup_renders_and_stays_hidden_in_phoenix() {
     assert!(!decoy.contains("CONNECTION REQUEST"));
     assert!(!decoy.contains("@Jk"));
 }
+
+#[test]
+fn clickable_sidebar_and_slash_menu_work_and_hide_in_phoenix() {
+    use offcord::rooms::GLOBAL_ROOM_ID;
+    use offcord::ui::normal::{hit_test, ClickTarget};
+    use ratatui::layout::Rect;
+
+    let cfg = AppConfig::default();
+    let storage = Storage::open_in_memory().unwrap();
+    let id = LocalIdentity::generate("Bunny".into(), "host".into());
+    let mut state = AppState::new(cfg, id, storage);
+    let area = Rect::new(0, 0, 120, 36);
+
+    // Sidebar starts at y=1 (below 1-row header), inner content starts at y=2:
+    // y=2: WORKSPACE, y=3: • status, y=4: blank, y=5: CHANNELS, y=6: # global, y=7: + Create Room
+    assert_eq!(
+        hit_test(area, &state, 5, 3),
+        Some(ClickTarget::SelectConversation(SelectedConversation::SystemLog))
+    );
+    assert_eq!(
+        hit_test(area, &state, 5, 6),
+        Some(ClickTarget::SelectConversation(SelectedConversation::Room(GLOBAL_ROOM_ID)))
+    );
+    assert_eq!(hit_test(area, &state, 5, 7), Some(ClickTarget::CreateRoom));
+
+    // Typing `/` opens the autocomplete menu.
+    state.input = "/".into();
+    state.cursor_pos = 1;
+    let backend = TestBackend::new(120, 36);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| render_app(f, &state)).unwrap();
+    let normal = buffer_text(&term);
+    assert!(normal.contains("COMMANDS"));
+    assert!(normal.contains("/connect"));
+    assert!(normal.contains("+ Create Room"));
+
+    // Phoenix Mode hides both sidebar & `/` popup completely.
+    state.phoenix.enter(Some(PhoenixTheme::Monitor));
+    term.draw(|f| render_app(f, &state)).unwrap();
+    let decoy = buffer_text(&term);
+    assert!(!decoy.contains("COMMANDS"));
+    assert!(!decoy.contains("Create Room"));
+}

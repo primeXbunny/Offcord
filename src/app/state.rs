@@ -104,8 +104,14 @@ pub struct AppState {
     pub room_typing: HashMap<Uuid, HashMap<Uuid, Instant>>,
     /// Throttle tracking for our own outgoing typing indicator packets.
     pub last_typing_sent: Option<(SelectedConversation, Instant)>,
+    /// When set, the next Enter stores the new room name and prompts for its secret code.
+    pub pending_room_name: bool,
     /// When set, the next Enter creates a room with this name using the typed secret code.
     pub pending_room_create: Option<String>,
+    /// Selected index inside the `/` command autocomplete popup.
+    pub cmd_menu_selected: usize,
+    /// Temporarily hides the `/` autocomplete popup after Esc until input changes.
+    pub cmd_menu_dismissed: bool,
     /// Set by `/update` to trigger an immediate background update check.
     pub request_manual_update: bool,
     /// Active update popup content (shown when `overlay == OverlayView::Update`).
@@ -213,7 +219,10 @@ impl AppState {
             global_unread: 0,
             room_typing: HashMap::new(),
             last_typing_sent: None,
+            pending_room_name: false,
             pending_room_create: None,
+            cmd_menu_selected: 0,
+            cmd_menu_dismissed: false,
             request_manual_update: false,
             update_popup: None,
             pending_update_popup: false,

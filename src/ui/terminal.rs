@@ -3,6 +3,7 @@ use std::io::{self, Stdout};
 use anyhow::Result;
 use crossterm::{
     cursor,
+    event::{DisableMouseCapture, EnableMouseCapture},
     execute,
     terminal::{
         disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
@@ -23,7 +24,13 @@ impl TerminalGuard {
     pub fn enter() -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, Clear(ClearType::All), cursor::Hide)?;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            Clear(ClearType::All),
+            cursor::Hide
+        )?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
 
@@ -54,6 +61,7 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
+            DisableMouseCapture,
             LeaveAlternateScreen,
             cursor::Show
         );
@@ -64,6 +72,6 @@ impl Drop for TerminalGuard {
 fn restore_terminal_best_effort() -> io::Result<()> {
     disable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, LeaveAlternateScreen, cursor::Show)?;
+    execute!(stdout, DisableMouseCapture, LeaveAlternateScreen, cursor::Show)?;
     Ok(())
 }

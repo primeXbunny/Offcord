@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
-use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEventKind,
+};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -32,7 +35,8 @@ use crate::rooms::{
 use crate::storage::{Storage, StoredMessage};
 use crate::transfer::TransferState;
 use crate::ui::{
-    play_splash, prompt_first_run_username, render_app, OnboardingExit, SplashExit, TerminalGuard,
+    cmd_menu, normal::{hit_test, is_in_chat_pane, ClickTarget}, play_splash,
+    prompt_first_run_username, render_app, OnboardingExit, SplashExit, TerminalGuard,
 };
 use crate::updater::{check_and_update, is_recent_restart_ts, UpdateOutcome};
 
@@ -247,6 +251,14 @@ pub async fn run_tui(
                 match maybe_term {
                     Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => {
                         handle_key_event(&mut state, key, &net_cmd).await?;
+                    }
+                    Some(Ok(TermEvent::Mouse(mouse))) => {
+                        if !state.phoenix.is_active() {
+                            if let Ok(sz) = guard.terminal.size() {
+                                let area = ratatui::layout::Rect::new(0, 0, sz.width, sz.height);
+                                handle_mouse_event(&mut state, area, mouse, &net_cmd).await?;
+                            }
+                        }
                     }
                     Some(Ok(TermEvent::Resize(_, _))) => {
                         // Ratatui automatically adapts on next draw.
@@ -709,14 +721,42 @@ async fn handle_key_event(
             state.show_member_panel = !state.show_member_panel;
         }
         KeyCode::Esc => {
-            state.overlay = OverlayView::None;
-            if let Some(name) = state.pending_room_create.take() {
+            if state.overlay != OverlayView::None {
+                state.overlay = OverlayView::None;
+            } else if !state.cmd_menu_dismissed
+                && !cmd_menu::matching_commands(&state.input).is_empty()
+            {
+                state.cmd_menu_dismissed = true;
+            } else if state.pending_room_name {
+                state.pending_room_name = false;
+                state.input.clear();
+                state.cursor_pos = 0;
+                state.status_hint = "Cancelled room creation".to_string();
+            } else if let Some(name) = state.pending_room_create.take() {
                 state.input.clear();
                 state.cursor_pos = 0;
                 state.status_hint = format!("Cancelled creating #{name}");
             }
         }
         KeyCode::Tab => {
+            if state.overlay == OverlayView::None
+                && !state.cmd_menu_dismissed
+                && state.pending_room_create.is_none()
+                && !state.pending_room_name
+            {
+                let matches = cmd_menu::matching_commands(&state.input);
+                if let Some(cmd) = matches.get(state.cmd_menu_selected.min(matches.len().saturating_sub(1))) {
+                    state.input = if cmd.takes_args {
+                        format!("{} ", cmd.name)
+                    } else {
+                        cmd.name.to_string()
+                    };
+                    state.cursor_pos = state.input.len();
+                    state.cmd_menu_selected = 0;
+                    state.cmd_menu_dismissed = false;
+                    return Ok(());
+                }
+            }
             send_typing_signal(state, false, net_cmd).await;
             state.cycle_conversation(true);
         }
@@ -731,9 +771,35 @@ async fn handle_key_event(
             state.scroll_offset = state.scroll_offset.saturating_sub(8);
         }
         KeyCode::Up => {
+            if state.overlay == OverlayView::None
+                && !state.cmd_menu_dismissed
+                && state.pending_room_create.is_none()
+                && !state.pending_room_name
+            {
+                let matches = cmd_menu::matching_commands(&state.input);
+                if !matches.is_empty() {
+                    state.cmd_menu_selected = if state.cmd_menu_selected == 0 {
+                        matches.len() - 1
+                    } else {
+                        state.cmd_menu_selected - 1
+                    };
+                    return Ok(());
+                }
+            }
             state.history_prev();
         }
         KeyCode::Down => {
+            if state.overlay == OverlayView::None
+                && !state.cmd_menu_dismissed
+                && state.pending_room_create.is_none()
+                && !state.pending_room_name
+            {
+                let matches = cmd_menu::matching_commands(&state.input);
+                if !matches.is_empty() {
+                    state.cmd_menu_selected = (state.cmd_menu_selected + 1) % matches.len();
+                    return Ok(());
+                }
+            }
             state.history_next();
         }
         KeyCode::Left => state.move_cursor_left(),
@@ -742,12 +808,16 @@ async fn handle_key_event(
         KeyCode::End => state.cursor_pos = state.input.len(),
         KeyCode::Backspace => {
             state.backspace();
+            state.cmd_menu_selected = 0;
+            state.cmd_menu_dismissed = false;
             if state.input.is_empty() && state.last_typing_sent.is_some() {
                 send_typing_signal(state, false, net_cmd).await;
             }
         }
         KeyCode::Delete => {
             state.delete_char();
+            state.cmd_menu_selected = 0;
+            state.cmd_menu_dismissed = false;
             if state.input.is_empty() && state.last_typing_sent.is_some() {
                 send_typing_signal(state, false, net_cmd).await;
             }
@@ -755,6 +825,26 @@ async fn handle_key_event(
         KeyCode::Enter => {
             if state.last_typing_sent.is_some() {
                 send_typing_signal(state, false, net_cmd).await;
+            }
+            if state.pending_room_name {
+                let raw = state.take_input();
+                let name = raw
+                    .trim()
+                    .trim_start_matches('#')
+                    .chars()
+                    .filter(|c| !c.is_control() && !c.is_whitespace())
+                    .take(24)
+                    .collect::<String>();
+                if name.is_empty() {
+                    state.status_hint = "Room name cannot be empty (Esc to cancel)".to_string();
+                } else {
+                    state.pending_room_name = false;
+                    state.pending_room_create = Some(name.clone());
+                    state.status_hint = format!(
+                        "Enter secret code for #{name} (input masked, Esc to cancel)"
+                    );
+                }
+                return Ok(());
             }
             if let Some(room_name) = state.pending_room_create.clone() {
                 let code = state.take_input();
@@ -770,6 +860,32 @@ async fn handle_key_event(
                 }
                 return Ok(());
             }
+            // If user hit Enter on a partial slash command (like `/` or `/up`), autocomplete it.
+            if !state.cmd_menu_dismissed {
+                let matches = cmd_menu::matching_commands(&state.input);
+                if !matches.is_empty() {
+                    let exact = matches
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(state.input.trim()));
+                    if !exact {
+                        let cmd = matches[state.cmd_menu_selected.min(matches.len() - 1)];
+                        state.cmd_menu_selected = 0;
+                        if cmd.takes_args {
+                            state.input = format!("{} ", cmd.name);
+                            state.cursor_pos = state.input.len();
+                            return Ok(());
+                        } else {
+                            let _ = state.take_input();
+                            if let Err(e) = handle_submit(state, cmd.name.to_string(), net_cmd).await {
+                                state.push_notice("ERR", format!("Command error: {e}"));
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            state.cmd_menu_selected = 0;
+            state.cmd_menu_dismissed = false;
             let text = state.take_input();
             if let Err(e) = handle_submit(state, text, net_cmd).await {
                 state.push_notice("ERR", format!("Command error: {e}"));
@@ -777,8 +893,90 @@ async fn handle_key_event(
         }
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             state.insert_char(ch);
-            if state.pending_room_create.is_none() && !state.input.starts_with('/') {
+            state.cmd_menu_selected = 0;
+            state.cmd_menu_dismissed = false;
+            if state.pending_room_create.is_none()
+                && !state.pending_room_name
+                && !state.input.starts_with('/')
+            {
                 send_typing_signal(state, true, net_cmd).await;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn handle_mouse_event(
+    state: &mut AppState,
+    area: ratatui::layout::Rect,
+    mouse: crossterm::event::MouseEvent,
+    net_cmd: &mpsc::Sender<NetworkCommand>,
+) -> Result<()> {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if state.overlay == OverlayView::None
+                && is_in_chat_pane(area, state, mouse.column, mouse.row)
+            {
+                state.scroll_offset = state.scroll_offset.saturating_add(3);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if state.overlay == OverlayView::None
+                && is_in_chat_pane(area, state, mouse.column, mouse.row)
+            {
+                state.scroll_offset = state.scroll_offset.saturating_sub(3);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            let Some(target) = hit_test(area, state, mouse.column, mouse.row) else {
+                return Ok(());
+            };
+            match target {
+                ClickTarget::SelectConversation(conv) => {
+                    send_typing_signal(state, false, net_cmd).await;
+                    state.pending_room_name = false;
+                    state.pending_room_create = None;
+                    state.select_conversation(conv);
+                }
+                ClickTarget::CreateRoom => {
+                    send_typing_signal(state, false, net_cmd).await;
+                    state.pending_room_create = None;
+                    state.pending_room_name = true;
+                    state.input.clear();
+                    state.cursor_pos = 0;
+                    state.cmd_menu_dismissed = true;
+                    state.status_hint = "Enter new room name (Enter to continue, Esc to cancel)".to_string();
+                }
+                ClickTarget::ConnectDiscovered(pid) => {
+                    if let Some(disc) = state.discovered.get(&pid).cloned() {
+                        state.last_auto_dial.insert(pid, Instant::now());
+                        let _ = net_cmd
+                            .send(NetworkCommand::Connect { addr: disc.addr })
+                            .await;
+                        state.push_notice(
+                            "INFO",
+                            format!("Connecting to @{} ({})...", disc.username, disc.addr),
+                        );
+                        state.status_hint = format!("Connecting to @{}...", disc.username);
+                    }
+                }
+                ClickTarget::CommandSuggestion(idx) => {
+                    let matches = cmd_menu::matching_commands(&state.input);
+                    if let Some(cmd) = matches.get(idx) {
+                        state.cmd_menu_selected = 0;
+                        state.cmd_menu_dismissed = false;
+                        if cmd.takes_args {
+                            state.input = format!("{} ", cmd.name);
+                            state.cursor_pos = state.input.len();
+                        } else {
+                            let _ = state.take_input();
+                            if let Err(e) = handle_submit(state, cmd.name.to_string(), net_cmd).await {
+                                state.push_notice("ERR", format!("Command error: {e}"));
+                            }
+                        }
+                    }
+                }
             }
         }
         _ => {}
