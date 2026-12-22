@@ -20,8 +20,8 @@ use crate::config::{AppConfig, APP_VERSION, DEFAULT_TCP_PORT};
 use crate::identity::PeerTrust;
 use crate::messaging::{open_direct_edit, open_direct_message, seal_direct_message, verify_delete};
 use crate::network::{
-    discovery::DiscoveryConfig, start_discovery, DiscoveredPeer, NetworkCommand, NetworkEvent,
-    NetworkManager,
+    diagnostics::preferred_local_ipv4, discovery::DiscoveryConfig, start_discovery, DiscoveredPeer,
+    DiscoveryHandle, NetworkCommand, NetworkEvent, NetworkManager,
 };
 use crate::phoenix::PhoenixTheme;
 use crate::protocol::{AckStatus, Packet};
@@ -121,41 +121,24 @@ pub async fn run_tui(
     let net_cmd = net_mgr.command_sender();
 
     // Start discovery unless disabled.
-    let discovery_handle = if !config.network.no_discovery {
-        let (disc_tx, mut disc_rx) = mpsc::channel::<DiscoveredPeer>(128);
-        let handle = start_discovery(
-            DiscoveryConfig {
-                installation_id: identity.installation_id,
-                username: identity.username.clone(),
-                device_name: identity.device_name.clone(),
-                short_fingerprint: identity.short_fingerprint(),
-                tcp_port: net_mgr.local_addr.port(),
-                discovery_port: config.network.discovery_port,
-                interface: config.network.interface.clone(),
-                enable_mdns: config.network.enable_mdns,
-                enable_udp_fallback: config.network.enable_udp_fallback,
-            },
-            disc_tx,
-            cancel.clone(),
+    let mut discovery_handle = if !config.network.no_discovery {
+        let (handle, mdns_ok, udp_ok) = spawn_discovery_service(
+            &config,
+            &identity,
+            net_mgr.local_addr.port(),
+            &net_event_tx,
+            &cancel,
         );
-        state.mdns_active = handle.mdns_active;
-        state.udp_active = handle.udp_active;
-
-        let fwd_tx = net_event_tx.clone();
-        let fwd_cancel = cancel.clone();
-        tokio::spawn(async move {
-            while let Some(peer) = tokio::select! {
-                _ = fwd_cancel.cancelled() => None,
-                p = disc_rx.recv() => p,
-            } {
-                let _ = fwd_tx.send(NetworkEvent::PeerDiscovered(peer)).await;
-            }
-        });
+        state.mdns_active = mdns_ok;
+        state.udp_active = udp_ok;
         Some(handle)
     } else {
         state.push_notice("INFO", "Automatic peer discovery disabled (--no-discovery).");
         None
     };
+
+    let mut last_local_ip = preferred_local_ipv4(config.network.interface.as_deref());
+    let mut last_net_check = Instant::now();
 
     // Connect to any configured `--connect` targets immediately.
     for target in &config.network.connect_peers {
@@ -275,6 +258,71 @@ pub async fn run_tui(
                     if last_metrics_refresh.elapsed() >= Duration::from_secs(1) {
                         state.phoenix.tick_metrics();
                         last_metrics_refresh = Instant::now();
+                    }
+                }
+                // Detect local IP / Wi-Fi / interface changes and automatically refresh discovery & reconnect.
+                if config.network.auto_reconnect && last_net_check.elapsed() >= Duration::from_secs(2) {
+                    last_net_check = Instant::now();
+                    let current_ip = preferred_local_ipv4(config.network.interface.as_deref());
+                    if current_ip != last_local_ip {
+                        info!(old = ?last_local_ip, new = ?current_ip, "local network changed; refreshing discovery and reconnecting");
+                        if let Some(old_handle) = discovery_handle.take() {
+                            old_handle.shutdown();
+                        }
+                        state.discovered.clear();
+                        state.discovered_at.clear();
+                        state.last_auto_dial.clear();
+
+                        match (last_local_ip, current_ip) {
+                            (None, Some(new_ip)) => {
+                                state.push_notice("OK", format!("Network restored ({new_ip}) — rediscovering peers..."));
+                                state.status_hint = format!("Network online ({new_ip}) — discovering peers...");
+                            }
+                            (Some(old_ip), Some(new_ip)) => {
+                                state.push_notice("INFO", format!("Network changed ({old_ip} → {new_ip}) — refreshing discovery & reconnecting..."));
+                                state.status_hint = format!("Network changed ({new_ip}) — reconnecting...");
+                            }
+                            (Some(old_ip), None) => {
+                                state.push_notice("WARN", format!("Network disconnected ({old_ip}) — waiting to reconnect..."));
+                                state.status_hint = "Network lost — waiting to reconnect...".to_string();
+                            }
+                            (None, None) => {}
+                        }
+
+                        if current_ip.is_some() {
+                            if !config.network.no_discovery {
+                                let (handle, mdns_ok, udp_ok) = spawn_discovery_service(
+                                    &config,
+                                    &identity,
+                                    net_mgr.local_addr.port(),
+                                    &net_event_tx,
+                                    &cancel,
+                                );
+                                state.mdns_active = mdns_ok;
+                                state.udp_active = udp_ok;
+                                discovery_handle = Some(handle);
+                            }
+                            // Ping currently online peers so dead half-open sockets fail fast.
+                            let online_ids: Vec<Uuid> = state
+                                .peers
+                                .iter()
+                                .filter(|(_, p)| p.online)
+                                .map(|(id, _)| *id)
+                                .collect();
+                            for pid in online_ids {
+                                let _ = net_cmd.send(NetworkCommand::Ping { peer_id: pid }).await;
+                            }
+                            // Re-dial any explicit `--connect` targets.
+                            for target in &config.network.connect_peers {
+                                if let Ok(addr) = parse_connect_addr(target, DEFAULT_TCP_PORT) {
+                                    let _ = net_cmd.send(NetworkCommand::Connect { addr }).await;
+                                }
+                            }
+                        } else {
+                            state.mdns_active = false;
+                            state.udp_active = false;
+                        }
+                        last_local_ip = current_ip;
                     }
                 }
                 // Automatically connect all discovered LAN peers into #global (no request needed).
@@ -796,6 +844,45 @@ async fn send_typing_signal(
         }
         SelectedConversation::SystemLog => {}
     }
+}
+
+fn spawn_discovery_service(
+    config: &AppConfig,
+    identity: &crate::identity::LocalIdentity,
+    tcp_port: u16,
+    net_event_tx: &mpsc::Sender<NetworkEvent>,
+    cancel: &CancellationToken,
+) -> (DiscoveryHandle, bool, bool) {
+    let (disc_tx, mut disc_rx) = mpsc::channel::<DiscoveredPeer>(128);
+    let handle = start_discovery(
+        DiscoveryConfig {
+            installation_id: identity.installation_id,
+            username: identity.username.clone(),
+            device_name: identity.device_name.clone(),
+            short_fingerprint: identity.short_fingerprint(),
+            tcp_port,
+            discovery_port: config.network.discovery_port,
+            interface: config.network.interface.clone(),
+            enable_mdns: config.network.enable_mdns,
+            enable_udp_fallback: config.network.enable_udp_fallback,
+        },
+        disc_tx,
+        cancel.clone(),
+    );
+    let mdns_ok = handle.mdns_active;
+    let udp_ok = handle.udp_active;
+
+    let fwd_tx = net_event_tx.clone();
+    let fwd_cancel = cancel.clone();
+    tokio::spawn(async move {
+        while let Some(peer) = tokio::select! {
+            _ = fwd_cancel.cancelled() => None,
+            p = disc_rx.recv() => p,
+        } {
+            let _ = fwd_tx.send(NetworkEvent::PeerDiscovered(peer)).await;
+        }
+    });
+    (handle, mdns_ok, udp_ok)
 }
 
 const AUTO_DIAL_COOLDOWN: Duration = Duration::from_secs(10);
