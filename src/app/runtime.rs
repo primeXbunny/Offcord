@@ -28,7 +28,7 @@ use crate::rooms::{
 };
 use crate::storage::{Storage, StoredMessage};
 use crate::transfer::TransferState;
-use crate::ui::{render_app, TerminalGuard};
+use crate::ui::{play_splash, render_app, SplashExit, TerminalGuard};
 use crate::updater::{check_and_update, UpdateOutcome};
 
 pub async fn run_tui(
@@ -122,6 +122,24 @@ pub async fn run_tui(
     }
 
     let mut guard = TerminalGuard::enter()?;
+    // Play animated boot splash in normal mode only; --phoenix stays instant & brand-free.
+    if !start_phoenix {
+        match play_splash(&mut guard, &state.identity.username).await? {
+            SplashExit::Continue => {}
+            SplashExit::EnterPhoenix => {
+                state.phoenix.enter(phoenix_theme);
+                state.notifications.set_silent(true);
+            }
+            SplashExit::Quit => {
+                if let Some(h) = discovery_handle {
+                    h.shutdown();
+                }
+                cancel.cancel();
+                drop(guard);
+                return Ok(());
+            }
+        }
+    }
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_metrics_refresh = Instant::now();
