@@ -622,8 +622,11 @@ async fn handle_key_event(
         return Ok(());
     }
 
-    // 3a. Alt+A toggles Anonymous Mode: sender name is hidden from both sides.
-    if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('a' | 'A')) {
+    // 3a. Alt+A (or Ctrl+A where Alt/Option is unavailable) toggles Anonymous Mode.
+    if matches!(key.code, KeyCode::Char('a' | 'A'))
+        && (key.modifiers.contains(KeyModifiers::ALT)
+            || key.modifiers.contains(KeyModifiers::CONTROL))
+    {
         state.anonymous_mode = !state.anonymous_mode;
         if state.anonymous_mode {
             state.status_hint =
@@ -2633,6 +2636,12 @@ mod tests {
 
         handle_key_event(&mut state, key, &net_cmd).await.unwrap();
         assert!(!state.anonymous_mode);
+        assert!(state.input.is_empty());
+
+        // Ctrl+A is the fallback where Alt/Option is unavailable (macOS, Termux).
+        let ctrl_a = crossterm::event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, ctrl_a, &net_cmd).await.unwrap();
+        assert!(state.anonymous_mode);
         assert!(state.input.is_empty());
     }
 

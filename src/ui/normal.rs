@@ -1001,7 +1001,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         )),
         Line::from(""),
         Line::from("  F12 / Ctrl+P      Toggle Phoenix Mode (System Monitor disguise)"),
-        Line::from("  Alt+A             Toggle Anonymous Mode (hide your name from peers)"),
+        Line::from("  Alt+A / Ctrl+A    Toggle Anonymous Mode (hide your name from peers)"),
         Line::from("  @name             Mention a user (type @, ↑↓ to pick, Tab/Enter to insert)"),
         Line::from("  Tab / Shift+Tab   Switch conversation / channel"),
         Line::from("  PgUp / PgDn       Scroll message history"),

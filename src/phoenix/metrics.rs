@@ -288,9 +288,13 @@ fn disk_mounts() -> Vec<String> {
     }
     #[cfg(not(windows))]
     {
+        // "/" works everywhere; add $HOME so macOS (/Users/x) and
+        // Termux/Android (/data/data/com.termux/files/home) show a real disk too.
         let mut mounts = vec!["/".to_string()];
-        if std::path::Path::new("/home").exists() {
-            mounts.push("/home".to_string());
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            if home.exists() && home != std::path::Path::new("/") {
+                mounts.push(home.to_string_lossy().to_string());
+            }
         }
         mounts
     }

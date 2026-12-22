@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -319,43 +319,56 @@ const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
 const MAX_PREVIEW_LINES: usize = 2000;
 const MAX_PREVIEW_LINE_CHARS: usize = 240;
 
+/// Candidate launchers, in order, for the current platform.
+fn viewer_candidates() -> Vec<(&'static str, Vec<&'static str>)> {
+    #[cfg(windows)]
+    {
+        // `explorer` opens with the default app and never interprets shell
+        // metacharacters in the file name (unlike `cmd /C start`).
+        vec![("explorer", vec![])]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![("open", vec![])]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Linux desktops, Termux on Android, and other Unix systems.
+        vec![
+            ("xdg-open", vec![]),
+            ("termux-open", vec![]),
+            ("gio", vec!["open"]),
+        ]
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        vec![]
+    }
+}
+
 /// Launch the OS default viewer for a completed Drop without blocking the TUI loop.
 pub fn open_file_externally(path: &Path) -> Result<()> {
     if !path.is_file() {
         anyhow::bail!("file no longer exists: {}", path.display());
     }
-    #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(path);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(path);
-        c
-    };
-    // Windows: `explorer <path>` opens the file with its default app and, unlike
-    // `cmd /C start`, never interprets shell metacharacters in the file name.
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("explorer");
-        c.arg(path);
-        c
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(path);
-        c
-    };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn()
-        .map(|_| ())
-        .with_context(|| format!("could not launch default viewer for {}", path.display()))
+    let mut last_err = None;
+    for (program, args) in viewer_candidates() {
+        let mut cmd = Command::new(program);
+        cmd.args(&args)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = Some(format!("{program}: {e}")),
+        }
+    }
+    let detail = last_err.unwrap_or_else(|| "no viewer command available".to_string());
+    Err(anyhow::anyhow!(
+        "could not launch a viewer for {} ({detail})",
+        path.display()
+    ))
 }
 
 /// Read a small UTF-8 text file for in-terminal viewing. Returns `Ok(None)` for binary/oversized files.

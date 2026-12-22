@@ -6,7 +6,7 @@
 
 <br />
 
-<h3>Offline-first, end-to-end encrypted peer-to-peer messaging for the Linux terminal.</h3>
+<h3>Offline-first, end-to-end encrypted peer-to-peer messaging for your terminal.</h3>
 <p>
   Offcord discovers peers on the same local network (Wi-Fi, Ethernet, or hotspot),<br />
   enables encrypted chat without internet or accounts, and supports file transfer and a privacy-focused Phoenix decoy mode.
@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202021-E57324?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" /></a>
-  <img src="https://img.shields.io/badge/Platform-Linux-2B6CB0?style=for-the-badge&logo=linux&logoColor=white" alt="Linux" />
+  <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Termux-2B6CB0?style=for-the-badge&logo=linux&logoColor=white" alt="Linux, macOS, Windows, Termux" />
   <img src="https://img.shields.io/badge/Network-Offline%20LAN%20P2P-1F9D55?style=for-the-badge" alt="Offline LAN P2P" />
   <img src="https://img.shields.io/badge/Security-TLS%20%2B%20E2EE-7C3AED?style=for-the-badge" alt="TLS + E2EE" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0EA5E9?style=for-the-badge" alt="MIT License" /></a>
@@ -60,10 +60,17 @@
 
 ## Quick Start
 
+### Platforms
+Offcord runs on **Linux**, **macOS**, **Windows**, and **Termux on Android**:
+
+- **Linux / macOS / Termux:** Rust toolchain + a C compiler (for the bundled SQLite).
+- **Windows:** Rust with the MSVC (or GNU) toolchain; use Windows Terminal for best key/Unicode support.
+- **Termux:** `pkg install rust clang` then build as below. `termux-open` (shipped with Termux) opens received files in Android apps.
+- **Keys:** `Alt+A` needs Option-as-Meta on macOS (iTerm2/Terminal setting); `Ctrl+A` is an alias everywhere. On macOS, `F1`–`F12` may need the `Fn` key.
+
 ### Prerequisites
-- Linux
 - Rust toolchain (`cargo`, `rustc`)
-- `gcc` (for the bundled SQLite build)
+- A C compiler: `gcc`/`clang` (Linux, macOS, Termux) or MSVC (Windows) for the bundled SQLite build
 
 ### Build
 ```bash
@@ -136,7 +143,7 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 | Shortcut / Command | Description |
 | :--- | :--- |
 | `F12` / `Ctrl+P` | Toggle Phoenix Mode (package-install decoy screen) |
-| `Alt+A` | Toggle Anonymous Mode (your name is hidden from peers) |
+| `Alt+A` / `Ctrl+A` | Toggle Anonymous Mode (your name is hidden from peers) |
 | `@name` | Mention a user — autocompletes from peers/room members; `↑/↓` to pick, `Tab`/`Enter` to insert |
 | `Tab` / `Shift+Tab` | Switch between `#global`, status, rooms, and DMs |
 | `PgUp` / `PgDn`, `F1`, `F2`, `F3` | Scroll history, help, members/transfers panel, view received files |

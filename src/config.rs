@@ -320,15 +320,29 @@ pub fn project_dirs() -> Option<ProjectDirs> {
     ProjectDirs::from("org", "offcord", APP_NAME)
 }
 
+/// Home directory fallback that also works on Windows and Termux/Android,
+/// where `ProjectDirs` may be unavailable.
+fn fallback_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+        })
+}
+
 pub fn default_config_path() -> PathBuf {
     project_dirs()
         .map(|d| d.config_dir().join("config.toml"))
+        .or_else(|| fallback_home().map(|h| h.join(".offcord").join("config.toml")))
         .unwrap_or_else(|| PathBuf::from(".offcord/config.toml"))
 }
 
 pub fn default_data_dir() -> PathBuf {
     project_dirs()
         .map(|d| d.data_local_dir().to_path_buf())
+        .or_else(|| fallback_home().map(|h| h.join(".offcord").join("data")))
         .unwrap_or_else(|| PathBuf::from(".offcord/data"))
 }
 
