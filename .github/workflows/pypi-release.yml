@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "assets/**"
+      - ".github/**"
     tags:
       - "v*"
   workflow_dispatch:
@@ -22,47 +27,153 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check-version:
-    name: Check if version is new on PyPI
+  prepare-version:
+    name: Check or auto-bump version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
-      version: ${{ steps.check.outputs.version }}
-      should_publish: ${{ steps.check.outputs.should_publish }}
+      version: ${{ steps.prep.outputs.version }}
+      target_sha: ${{ steps.prep.outputs.target_sha }}
+      should_publish: ${{ steps.prep.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Compare Cargo.toml version against PyPI
-        id: check
+      - name: Check PyPI and auto-bump patch version if needed
+        id: prep
         run: |
-          CARGO_VER="$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")"
-          echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+          import urllib.error
+          import urllib.request
 
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG_VER="${GITHUB_REF_NAME#v}"
-            echo "Tag: ${TAG_VER}, Cargo.toml: ${CARGO_VER}"
-            if [ "${TAG_VER}" != "${CARGO_VER}" ]; then
-              echo "::error::Git tag v${TAG_VER} does not match Cargo.toml version ${CARGO_VER}"
-              exit 1
-            fi
-          fi
+          gh_out = os.environ["GITHUB_OUTPUT"]
+          gh_ref = os.environ.get("GITHUB_REF", "")
+          gh_ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          gh_event = os.environ.get("GITHUB_EVENT_NAME", "")
+          gh_sha = os.environ["GITHUB_SHA"]
 
-          STATUS="$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/offcord/${CARGO_VER}/json")"
-          echo "PyPI status for offcord==${CARGO_VER}: HTTP ${STATUS}"
-          if [ "${STATUS}" = "404" ]; then
-            echo "New version ${CARGO_VER} detected — will build and publish to PyPI."
-            echo "should_publish=true" >> "$GITHUB_OUTPUT"
-          elif [ "${STATUS}" = "200" ]; then
-            echo "Version ${CARGO_VER} is already published on PyPI — skipping publish."
-            echo "should_publish=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::Unexpected HTTP ${STATUS} checking PyPI for offcord==${CARGO_VER}"
-            exit 1
-          fi
+          def set_out(k, v):
+              with open(gh_out, "a") as f:
+                  f.write(f"{k}={v}\n")
+
+          def parse_semver(v):
+              core = v.strip().lstrip("vV").split("-", 1)[0].split("+", 1)[0]
+              parts = core.split(".")
+              return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+          def get_json(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "offcord-release-bot"})
+              try:
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      return resp.status, json.loads(resp.read().decode())
+              except urllib.error.HTTPError as e:
+                  return e.code, None
+
+          cargo_text = open("Cargo.toml", "r").read()
+          cargo_ver = tomllib.loads(cargo_text)["package"]["version"]
+          print(f"Cargo.toml version: {cargo_ver}")
+
+          if gh_ref.startswith("refs/tags/v"):
+              tag_ver = gh_ref_name[1:]
+              if tag_ver != cargo_ver:
+                  print(f"::error::Git tag v{tag_ver} does not match Cargo.toml version {cargo_ver}")
+                  sys.exit(1)
+
+          status, _ = get_json(f"https://pypi.org/pypi/offcord/{cargo_ver}/json")
+          print(f"PyPI status for offcord=={cargo_ver}: HTTP {status}")
+
+          if status == 404:
+              print(f"Version {cargo_ver} is new on PyPI — publishing without auto-bump.")
+              set_out("version", cargo_ver)
+              set_out("target_sha", gh_sha)
+              set_out("should_publish", "true")
+              sys.exit(0)
+          elif status != 200:
+              print(f"::error::Unexpected HTTP {status} checking PyPI for offcord=={cargo_ver}")
+              sys.exit(1)
+
+          # Version is already on PyPI.
+          if gh_ref.startswith("refs/tags/v"):
+              print(f"::error::Version {cargo_ver} is already published on PyPI.")
+              sys.exit(1)
+
+          if gh_event == "workflow_dispatch":
+              print(f"Manual dispatch for already-published version {cargo_ver} — skipping publish.")
+              set_out("version", cargo_ver)
+              set_out("target_sha", gh_sha)
+              set_out("should_publish", "false")
+              sys.exit(0)
+
+          commit_msg = subprocess.check_output(
+              ["git", "log", "-1", "--pretty=%s"], text=True
+          ).strip()
+          if commit_msg.startswith("chore(release):") or "[skip ci]" in commit_msg:
+              print("Release bot commit detected — skipping auto-bump.")
+              set_out("version", cargo_ver)
+              set_out("target_sha", gh_sha)
+              set_out("should_publish", "false")
+              sys.exit(0)
+
+          latest_status, latest_data = get_json("https://pypi.org/pypi/offcord/json")
+          if latest_status != 200 or not latest_data:
+              print(f"::error::Could not fetch latest PyPI metadata (HTTP {latest_status})")
+              sys.exit(1)
+          pypi_latest = latest_data["info"]["version"]
+          print(f"Latest version on PyPI: {pypi_latest}")
+
+          base = max(parse_semver(cargo_ver), parse_semver(pypi_latest))
+          new_ver = f"{base[0]}.{base[1]}.{base[2] + 1}"
+          print(f"Auto-bumping version: {cargo_ver} -> {new_ver}")
+
+          new_cargo, n_cargo = re.subn(
+              r'(^name\s*=\s*"offcord"\s*\nversion\s*=\s*")[^"]+(")',
+              rf"\g<1>{new_ver}\g<2>",
+              cargo_text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if n_cargo != 1:
+              print("::error::Failed to update version in Cargo.toml")
+              sys.exit(1)
+          open("Cargo.toml", "w").write(new_cargo)
+
+          lock_text = open("Cargo.lock", "r").read()
+          new_lock, n_lock = re.subn(
+              r'(\[\[package\]\]\s*\nname\s*=\s*"offcord"\s*\nversion\s*=\s*")[^"]+(")',
+              rf"\g<1>{new_ver}\g<2>",
+              lock_text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if n_lock != 1:
+              print("::error::Failed to update offcord version in Cargo.lock")
+              sys.exit(1)
+          open("Cargo.lock", "w").write(new_lock)
+
+          subprocess.check_call(["git", "config", "user.name", "github-actions[bot]"])
+          subprocess.check_call(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+          subprocess.check_call(["git", "add", "Cargo.toml", "Cargo.lock"])
+          subprocess.check_call(["git", "commit", "-m", f"chore(release): bump version to {new_ver} [skip ci]"])
+          subprocess.check_call(["git", "push", "origin", "HEAD:main"])
+          new_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+          set_out("version", new_ver)
+          set_out("target_sha", new_sha)
+          set_out("should_publish", "true")
+          PY
 
   build-wheels:
     name: Build wheel (linux ${{ matrix.target }})
-    needs: check-version
-    if: needs.check-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    needs: prepare-version
+    if: needs.prepare-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -72,6 +183,8 @@ jobs:
           - aarch64
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-version.outputs.target_sha }}
 
       - name: Build wheel
         uses: PyO3/maturin-action@v1
@@ -96,11 +209,13 @@ jobs:
 
   build-sdist:
     name: Build source distribution
-    needs: check-version
-    if: needs.check-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    needs: prepare-version
+    if: needs.prepare-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-version.outputs.target_sha }}
 
       - name: Build sdist
         uses: PyO3/maturin-action@v1
@@ -116,8 +231,8 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: [check-version, build-wheels, build-sdist]
-    if: needs.check-version.outputs.should_publish == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    needs: [prepare-version, build-wheels, build-sdist]
+    if: needs.prepare-version.outputs.should_publish == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-latest
     environment:
       name: pypi
