@@ -124,6 +124,10 @@ pub struct AppState {
     pub pending_outgoing_connects: HashMap<Uuid, Uuid>,
     /// Deferred flag when a connect request arrives during Phoenix Mode.
     pub pending_connect_popup: bool,
+    /// First time each currently-discovered peer was seen (for fallback auto-dial).
+    pub discovered_at: HashMap<Uuid, Instant>,
+    /// Last automatic TCP dial timestamp per discovered peer (prevents beacon spam).
+    pub last_auto_dial: HashMap<Uuid, Instant>,
 
     pub selected: SelectedConversation,
     pub messages: Vec<StoredMessage>,
@@ -219,6 +223,8 @@ impl AppState {
             pending_connect_queue: HashMap::new(),
             pending_outgoing_connects: HashMap::new(),
             pending_connect_popup: false,
+            discovered_at: HashMap::new(),
+            last_auto_dial: HashMap::new(),
             selected: SelectedConversation::Room(GLOBAL_ROOM_ID),
             messages: Vec::new(),
             system_notices: Vec::new(),

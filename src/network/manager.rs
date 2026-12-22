@@ -869,20 +869,25 @@ async fn run_authenticated_session<S>(
 
     cancel.cancel();
     writer_task.abort();
-    // Only remove if our session is still the registered one.
+    // Only remove and emit disconnect if our session is still the registered one.
     let mut map = peers.write().await;
-    if let Some(entry) = map.get(&peer_uuid) {
-        if entry.cancel.is_cancelled() {
+    let was_active = match map.get(&peer_uuid) {
+        Some(entry) if entry.cancel.is_cancelled() => {
             map.remove(&peer_uuid);
+            true
         }
-    }
+        None => true,
+        Some(_) => false,
+    };
     drop(map);
 
-    let _ = event_tx
-        .send(NetworkEvent::PeerDisconnected {
-            peer_id: peer_uuid,
-            username: peer_username,
-            reason: dc_reason,
-        })
-        .await;
+    if was_active {
+        let _ = event_tx
+            .send(NetworkEvent::PeerDisconnected {
+                peer_id: peer_uuid,
+                username: peer_username,
+                reason: dc_reason,
+            })
+            .await;
+    }
 }

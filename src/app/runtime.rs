@@ -277,6 +277,8 @@ pub async fn run_tui(
                         last_metrics_refresh = Instant::now();
                     }
                 }
+                // Automatically connect all discovered LAN peers into #global (no request needed).
+                auto_dial_discovered_peers(&mut state, &net_cmd).await;
             }
         }
     }
@@ -796,6 +798,50 @@ async fn send_typing_signal(
     }
 }
 
+const AUTO_DIAL_COOLDOWN: Duration = Duration::from_secs(10);
+const AUTO_DIAL_TIE_WAIT: Duration = Duration::from_secs(3);
+
+/// Automatically dials discovered LAN peers so they join `#global` immediately with no request.
+/// The smaller-UUID peer dials right away; if still not connected after `AUTO_DIAL_TIE_WAIT`,
+/// the larger-UUID peer dials too (so one-way blocks or missed dials never leave peers stuck).
+async fn auto_dial_discovered_peers(
+    state: &mut AppState,
+    net_cmd: &mpsc::Sender<NetworkCommand>,
+) {
+    let now = Instant::now();
+    let candidates: Vec<(Uuid, SocketAddr)> = state
+        .discovered
+        .iter()
+        .filter_map(|(pid, disc)| {
+            if *pid == state.identity.installation_id {
+                return None;
+            }
+            if state.peers.get(pid).map(|p| p.online).unwrap_or(false) {
+                return None;
+            }
+            if state.storage.is_blocked(*pid).unwrap_or(false) {
+                return None;
+            }
+            let first_seen = *state.discovered_at.get(pid).unwrap_or(&now);
+            let is_initiator = state.identity.installation_id < *pid;
+            if !is_initiator && now.duration_since(first_seen) < AUTO_DIAL_TIE_WAIT {
+                return None;
+            }
+            if let Some(last) = state.last_auto_dial.get(pid) {
+                if now.duration_since(*last) < AUTO_DIAL_COOLDOWN {
+                    return None;
+                }
+            }
+            Some((*pid, disc.addr))
+        })
+        .collect();
+
+    for (pid, addr) in candidates {
+        state.last_auto_dial.insert(pid, now);
+        let _ = net_cmd.send(NetworkCommand::Connect { addr }).await;
+    }
+}
+
 async fn handle_network_event(
     state: &mut AppState,
     event: NetworkEvent,
@@ -815,24 +861,32 @@ async fn handle_network_event(
                 .get(&disc.installation_id)
                 .map(|p| p.online)
                 .unwrap_or(false);
+            if already_online {
+                state.discovered.remove(&disc.installation_id);
+                state.discovered_at.remove(&disc.installation_id);
+                state.last_auto_dial.remove(&disc.installation_id);
+                return Ok(());
+            }
             let is_blocked = state
                 .storage
                 .is_blocked(disc.installation_id)
                 .unwrap_or(false);
-            if already_online || is_blocked {
+            if is_blocked {
                 return Ok(());
             }
+            state
+                .discovered_at
+                .entry(disc.installation_id)
+                .or_insert_with(Instant::now);
             state.discovered.insert(disc.installation_id, disc.clone());
-            // Deterministic tie-breaker so only one peer dials to avoid duplicate crossed sockets.
-            if state.identity.installation_id < disc.installation_id {
-                let _ = net_cmd
-                    .send(NetworkCommand::Connect { addr: disc.addr })
-                    .await;
-            }
+            // Auto-connect straight into #global with no request needed.
+            auto_dial_discovered_peers(state, net_cmd).await;
         }
         NetworkEvent::PeerConnected(info) => {
             let pid = info.identity.installation_id;
             state.discovered.remove(&pid);
+            state.discovered_at.remove(&pid);
+            state.last_auto_dial.remove(&pid);
             let entry = PeerEntry {
                 identity: info.identity.clone(),
                 addr: Some(info.addr),
@@ -919,6 +973,7 @@ async fn handle_network_event(
             if let Some(p) = state.peers.get_mut(&peer_id) {
                 p.online = false;
             }
+            state.last_auto_dial.remove(&peer_id);
             state.clear_peer_typing(peer_id);
             let affected_rooms = state.rooms.mark_host_offline(peer_id);
             for rid in affected_rooms {
