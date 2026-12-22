@@ -62,6 +62,8 @@ pub struct ActiveTransfer {
     pub started_at: Instant,
     pub speed_bps: f64,
     pub zero_chunk_sent: bool,
+    /// Argon2id PHC hash when the file is password-protected for viewing.
+    pub password_hash: Option<String>,
 }
 
 impl ActiveTransfer {
@@ -94,6 +96,7 @@ impl ActiveTransfer {
             bytes_transferred: self.bytes_transferred,
             sha256: self.sha256.clone(),
             state: self.state.as_str().to_string(),
+            password_hash: self.password_hash.clone(),
             updated_at: Utc::now(),
         }
     }
@@ -137,7 +140,7 @@ impl TransferManager {
         peer_name: String,
         source_path: &Path,
     ) -> Result<ActiveTransfer> {
-        self.prepare_outgoing_with_sha(peer_id, peer_name, source_path, None)
+        self.prepare_outgoing_with_sha(peer_id, peer_name, source_path, None, None)
     }
 
     /// Prepare an outgoing offer. Pass a precomputed SHA-256 when offering the same
@@ -148,6 +151,7 @@ impl TransferManager {
         peer_name: String,
         source_path: &Path,
         digest: Option<String>,
+        password_hash: Option<String>,
     ) -> Result<ActiveTransfer> {
         let meta = fs::metadata(source_path)
             .with_context(|| format!("cannot read file {}", source_path.display()))?;
@@ -187,8 +191,10 @@ impl TransferManager {
             started_at: Instant::now(),
             speed_bps: 0.0,
             zero_chunk_sent: false,
+            password_hash,
         };
-        self.transfers.insert(transfer.transfer_id, transfer.clone());
+        self.transfers
+            .insert(transfer.transfer_id, transfer.clone());
         Ok(transfer)
     }
 
@@ -201,6 +207,7 @@ impl TransferManager {
         file_size: u64,
         sha256: String,
         chunk_size: usize,
+        password_hash: Option<String>,
     ) -> Result<ActiveTransfer> {
         if file_size > self.max_file_size {
             bail!(
@@ -241,13 +248,18 @@ impl TransferManager {
             started_at: Instant::now(),
             speed_bps: 0.0,
             zero_chunk_sent: false,
+            password_hash,
         };
         self.transfers.insert(transfer_id, transfer.clone());
         Ok(transfer)
     }
 
     /// Read a single chunk from an outgoing file without buffering the entire file in memory.
-    pub fn read_next_chunk(&mut self, transfer_id: Uuid, offset: u64) -> Result<Option<(u64, String)>> {
+    pub fn read_next_chunk(
+        &mut self,
+        transfer_id: Uuid,
+        offset: u64,
+    ) -> Result<Option<(u64, String)>> {
         let t = self
             .transfers
             .get_mut(&transfer_id)
@@ -333,11 +345,7 @@ impl TransferManager {
         t.speed_bps = t.bytes_transferred as f64 / elapsed;
 
         if t.bytes_transferred >= t.file_size {
-            let actual = Self::finalize_transfer(
-                t,
-                &part,
-                &self.download_dir,
-            )?;
+            let actual = Self::finalize_transfer(t, &part, &self.download_dir)?;
             Ok((new_offset, Some(actual)))
         } else {
             Ok((new_offset, None))
@@ -438,11 +446,7 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
         bail!("filename contains NUL byte");
     }
     // Extract only the final component across both Unix and Windows separators.
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
     if base.is_empty() || base == "." || base == ".." {
         bail!("invalid filename (path traversal rejected)");
     }
@@ -487,10 +491,7 @@ pub fn safe_unique_destination(dir: &Path, safe_name: &str) -> Result<PathBuf> {
         return Ok(candidate);
     }
     let p = Path::new(safe_name);
-    let stem = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = p.extension().and_then(|s| s.to_str());
     for i in 1..10_000u32 {
         let name = match ext {
@@ -522,8 +523,14 @@ mod tests {
     #[test]
     fn sanitize_makes_names_windows_safe() {
         // Characters Windows forbids are replaced instead of failing the drop on write.
-        assert_eq!(sanitize_filename("report:2024?.pdf").unwrap(), "report_2024_.pdf");
-        assert_eq!(sanitize_filename("a<b>c|d\"e*f.txt").unwrap(), "a_b_c_d_e_f.txt");
+        assert_eq!(
+            sanitize_filename("report:2024?.pdf").unwrap(),
+            "report_2024_.pdf"
+        );
+        assert_eq!(
+            sanitize_filename("a<b>c|d\"e*f.txt").unwrap(),
+            "a_b_c_d_e_f.txt"
+        );
         // Trailing dots/spaces are illegal on Windows.
         assert_eq!(sanitize_filename("notes.txt.  ").unwrap(), "notes.txt");
         // Reserved device names are escaped, even with an extension or different case.
@@ -531,7 +538,10 @@ mod tests {
         assert_eq!(sanitize_filename("nul.txt").unwrap(), "_nul.txt");
         assert_eq!(sanitize_filename("Com1.log").unwrap(), "_Com1.log");
         // A normal name is untouched.
-        assert_eq!(sanitize_filename("holiday photo.jpg").unwrap(), "holiday photo.jpg");
+        assert_eq!(
+            sanitize_filename("holiday photo.jpg").unwrap(),
+            "holiday photo.jpg"
+        );
     }
 
     #[test]
@@ -545,11 +555,15 @@ mod tests {
         // Pre-create an existing file with same name to verify no-overwrite rename.
         fs::write(dst_dir.path().join("report.bin"), b"existing").unwrap();
 
-        let mut sender = TransferManager::new(src_dir.path().to_path_buf(), 10 * 1024 * 1024, 32 * 1024);
-        let mut receiver = TransferManager::new(dst_dir.path().to_path_buf(), 10 * 1024 * 1024, 32 * 1024);
+        let mut sender =
+            TransferManager::new(src_dir.path().to_path_buf(), 10 * 1024 * 1024, 32 * 1024);
+        let mut receiver =
+            TransferManager::new(dst_dir.path().to_path_buf(), 10 * 1024 * 1024, 32 * 1024);
 
         let peer_id = Uuid::new_v4();
-        let offer = sender.prepare_outgoing(peer_id, "Bob".into(), &src_file).unwrap();
+        let offer = sender
+            .prepare_outgoing(peer_id, "Bob".into(), &src_file)
+            .unwrap();
         sender.get_mut(offer.transfer_id).unwrap().state = TransferState::Active;
 
         receiver
@@ -561,13 +575,16 @@ mod tests {
                 offer.file_size,
                 offer.sha256.clone(),
                 offer.chunk_size,
+                None,
             )
             .unwrap();
         receiver.get_mut(offer.transfer_id).unwrap().state = TransferState::Active;
 
         let mut offset = 0u64;
         let mut completed_sha = None;
-        while let Some((off, chunk_b64)) = sender.read_next_chunk(offer.transfer_id, offset).unwrap() {
+        while let Some((off, chunk_b64)) =
+            sender.read_next_chunk(offer.transfer_id, offset).unwrap()
+        {
             let (next_off, done) = receiver
                 .write_received_chunk(offer.transfer_id, off, &chunk_b64)
                 .unwrap();
@@ -579,7 +596,10 @@ mod tests {
 
         assert_eq!(completed_sha.as_deref(), Some(offer.sha256.as_str()));
         // Original existing file must remain intact.
-        assert_eq!(fs::read(dst_dir.path().join("report.bin")).unwrap(), b"existing");
+        assert_eq!(
+            fs::read(dst_dir.path().join("report.bin")).unwrap(),
+            b"existing"
+        );
         // New file saved safely as report (1).bin with identical bytes.
         let recv_path = receiver.get(offer.transfer_id).unwrap().final_path.clone();
         assert_eq!(fs::read(recv_path).unwrap(), payload);
@@ -608,6 +628,7 @@ mod tests {
                 offer.file_size,
                 offer.sha256.clone(),
                 offer.chunk_size,
+                None,
             )
             .unwrap();
         receiver.get_mut(offer.transfer_id).unwrap().state = TransferState::Active;
@@ -618,7 +639,10 @@ mod tests {
             .expect("empty file should emit one empty chunk");
         assert_eq!(off, 0);
         assert!(chunk_b64.is_empty());
-        assert!(sender.read_next_chunk(offer.transfer_id, 0).unwrap().is_none());
+        assert!(sender
+            .read_next_chunk(offer.transfer_id, 0)
+            .unwrap()
+            .is_none());
 
         let (next, sha) = receiver
             .write_received_chunk(offer.transfer_id, off, &chunk_b64)
@@ -646,6 +670,7 @@ mod tests {
                 payload.len() as u64,
                 compute_file_sha256(&write_temp_file(dst_dir.path(), payload)).unwrap(),
                 16,
+                None,
             )
             .unwrap();
         receiver.get_mut(tid).unwrap().state = TransferState::Active;

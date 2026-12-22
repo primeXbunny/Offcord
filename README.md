@@ -142,14 +142,15 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 | `PgUp` / `PgDn`, `F1`, `F2`, `F3` | Scroll history, help, members/transfers panel, view received files |
 | `/create ROOM [CODE]` | Create a private room (small popup prompts for name & masked code if omitted) |
 | `/room CODE` | Join a private room by secret code |
-| `/join ROOM [CODE]`, `/invite USER`, `/kick USER`, `/leave` | Manage custom rooms |
+| `/join [ROOM] [CODE]`, `/invite USER`, `/kick USER`, `/leave` | Manage custom rooms (`/join` prompts for name & password if omitted) |
 | `/deletechannel [ROOM]` | Delete a channel you host (asks for confirmation) |
+| `/clear` | Clear the local message history of the current chat/room |
 | `/msg USER TEXT` | Send an encrypted direct message |
 | `/connect IP[:PORT]`, `/disconnect USER`, `/block USER` | Manage peer connections and blocklist |
 | `/users`, `/me`, `/ping USER`, `/network` | Inspect peers, identity, latency, and interfaces |
-| `/file PATH` | Offer a file to the active DM peer |
+| `/file PATH [PW]` | Share a file (set `PW` to require a password before it can be viewed) |
 | `/accept`, `/reject`, `/pause`, `/resume`, `/cancel <ID>` | Control file transfers |
-| `/drops`, `/view <ID|NAME>`, `/open <ID|NAME>` | Browse, preview (in TUI), or open received files |
+| `/drops`, `/view <ID|NAME>`, `/open <ID|NAME>` | Browse received files; `/open` shows text in a popup (asking the password first) or opens it with your system viewer |
 | `/edit`, `/delete`, `/reply`, `/react <ID> ...` | Message actions |
 | `/search TEXT`, `/history` | Search local history |
 | `/update` | Check for updates and rebuild (when available) |

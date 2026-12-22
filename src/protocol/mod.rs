@@ -240,6 +240,9 @@ pub enum Packet {
         sha256: String,
         chunk_size: usize,
         resume_supported: bool,
+        /// Argon2id PHC hash when the sender protected the file with a password.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password_hash: Option<String>,
     },
     FileAccept {
         transfer_id: Uuid,
@@ -316,8 +319,7 @@ pub fn decode_frame(bytes: &[u8], max_bytes: usize) -> Result<WireFrame> {
     if bytes.len() > max_bytes {
         bail!("incoming wire frame too large ({} bytes)", bytes.len());
     }
-    let frame: WireFrame =
-        serde_json::from_slice(bytes).context("malformed JSON in wire frame")?;
+    let frame: WireFrame = serde_json::from_slice(bytes).context("malformed JSON in wire frame")?;
     if frame.version != PROTOCOL_VERSION {
         bail!(
             "unsupported protocol version {} (expected {})",

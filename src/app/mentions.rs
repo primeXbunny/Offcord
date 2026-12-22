@@ -58,7 +58,11 @@ pub fn segments(text: &str) -> Vec<(&str, bool)> {
                 .map(char::is_whitespace)
                 .unwrap_or(false);
         let after = &text[absolute + 1..];
-        let name_len = after.chars().take_while(|c| is_name_char(*c)).map(char::len_utf8).sum::<usize>();
+        let name_len = after
+            .chars()
+            .take_while(|c| is_name_char(*c))
+            .map(char::len_utf8)
+            .sum::<usize>();
         if boundary && name_len > 0 {
             if plain_start < absolute {
                 out.push((&text[plain_start..absolute], false));
@@ -81,7 +85,12 @@ mod tests {
     use super::*;
 
     fn names() -> Vec<String> {
-        vec!["Alice".into(), "Bob".into(), "lix".into(), "Lixdroid".into()]
+        vec![
+            "Alice".into(),
+            "Bob".into(),
+            "lix".into(),
+            "Lixdroid".into(),
+        ]
     }
 
     #[test]

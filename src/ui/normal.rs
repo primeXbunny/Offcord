@@ -96,10 +96,7 @@ pub fn is_in_chat_pane(area: Rect, state: &AppState, col: u16, row: u16) -> bool
 
 /// Hit-tests a left click at `(col, row)` against clickable sidebar items, members, and `/` popup.
 pub fn hit_test(area: Rect, state: &AppState, col: u16, row: u16) -> Option<ClickTarget> {
-    if state.overlay != OverlayView::None
-        || state.pending_room_create.is_some()
-        || state.pending_room_name
-    {
+    if state.overlay != OverlayView::None || state.room_prompt_active() {
         return None;
     }
     let (_, sidebar, center, right_panel, _) = workspace_layout(area, state);
@@ -107,8 +104,7 @@ pub fn hit_test(area: Rect, state: &AppState, col: u16, row: u16) -> Option<Clic
     // 1. Check floating `/` command autocomplete popup first (renders on top of chat pane).
     // The `@` mention popup reuses that space but is keyboard-driven only.
     if !state.cmd_menu_dismissed
-        && state.pending_room_create.is_none()
-        && !state.pending_room_name
+        && !state.room_prompt_active()
         && state.mention_candidates().is_empty()
     {
         let matches = cmd_menu::matching_commands(&state.input);
@@ -139,7 +135,9 @@ pub fn hit_test(area: Rect, state: &AppState, col: u16, row: u16) -> Option<Clic
         let click_row = row - (sidebar.y + 1);
         r_idx += 1; // "WORKSPACE"
         if click_row == r_idx {
-            return Some(ClickTarget::SelectConversation(SelectedConversation::SystemLog));
+            return Some(ClickTarget::SelectConversation(
+                SelectedConversation::SystemLog,
+            ));
         }
         r_idx += 1; // "• status"
         r_idx += 1; // blank
@@ -248,7 +246,10 @@ pub fn hit_test(area: Rect, state: &AppState, col: u16, row: u16) -> Option<Clic
 
 pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
     let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)), area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(BG).fg(TEXT)),
+        area,
+    );
 
     let (header_rect, sidebar_rect, center_rect, right_rect, status_rect) =
         workspace_layout(area, state);
@@ -264,18 +265,12 @@ pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
     // Floating `/` command or `@` mention autocomplete popup (no modal overlay active).
     if state.overlay == OverlayView::None
         && !state.cmd_menu_dismissed
-        && state.pending_room_create.is_none()
-        && !state.pending_room_name
+        && !state.room_prompt_active()
     {
         let mentions = state.mention_candidates();
         if !mentions.is_empty() {
             let (_, composer_rect) = center_chunks(center_rect, state);
-            cmd_menu::render_mention_menu(
-                frame,
-                composer_rect,
-                &mentions,
-                state.cmd_menu_selected,
-            );
+            cmd_menu::render_mention_menu(frame, composer_rect, &mentions, state.cmd_menu_selected);
         } else {
             let matches = cmd_menu::matching_commands(&state.input);
             if !matches.is_empty() {
@@ -293,9 +288,10 @@ pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
         OverlayView::Drops => render_drops_overlay(frame, area, state),
         OverlayView::FileText => render_file_text_overlay(frame, area, state),
         OverlayView::ConfirmDelete => render_delete_confirm(frame, area, state),
+        OverlayView::FilePassword => render_file_password(frame, area, state),
         OverlayView::None => {
-            if state.pending_room_name || state.pending_room_create.is_some() {
-                render_room_create_popup(frame, area, state);
+            if state.room_prompt_active() {
+                render_room_prompt_popup(frame, area, state);
             }
         }
     }
@@ -336,7 +332,9 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             } else {
                 format!("  @{}  ", state.identity.username)
             },
-            Style::default().fg(if state.anonymous_mode { AMBER } else { TEXT }).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(if state.anonymous_mode { AMBER } else { TEXT })
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             if state.anonymous_mode { " ANON " } else { "" },
@@ -354,12 +352,12 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             },
             Style::default().fg(GREEN),
         ),
-        Span::styled(
-            format!("  {clock} "),
-            Style::default().fg(MUTED),
-        ),
+        Span::styled(format!("  {clock} "), Style::default().fg(MUTED)),
     ]);
-    frame.render_widget(Paragraph::new(header).style(Style::default().bg(SIDEBAR_BG)), area);
+    frame.render_widget(
+        Paragraph::new(header).style(Style::default().bg(SIDEBAR_BG)),
+        area,
+    );
 }
 
 fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -372,7 +370,11 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
     ))));
     items.push(ListItem::new(Line::from(Span::styled(
-        if sys_active { "> • status" } else { "  • status" },
+        if sys_active {
+            "> • status"
+        } else {
+            "  • status"
+        },
         if sys_active {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
@@ -441,7 +443,8 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ))));
     } else {
         for p in peers {
-            let active = state.selected == SelectedConversation::DirectPeer(p.identity.installation_id);
+            let active =
+                state.selected == SelectedConversation::DirectPeer(p.identity.installation_id);
             let dot = if p.online {
                 Span::styled("● ", Style::default().fg(GREEN))
             } else {
@@ -467,7 +470,10 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             items.push(ListItem::new(Line::from(vec![
                 Span::raw(if active { ">" } else { " " }),
                 dot,
-                Span::styled(format!("@{}{badge}{unread}", p.identity.username), name_style),
+                Span::styled(
+                    format!("@{}{badge}{unread}", p.identity.username),
+                    name_style,
+                ),
             ])));
         }
     }
@@ -539,7 +545,11 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             if *rid == GLOBAL_ROOM_ID {
                 " #global — LAN chat (auto-joined, E2EE) ".to_string()
             } else if let Some(r) = state.rooms.get_room(*rid) {
-                let host_flag = if r.host_offline { " [HOST OFFLINE]" } else { "" };
+                let host_flag = if r.host_offline {
+                    " [HOST OFFLINE]"
+                } else {
+                    ""
+                };
                 let desc = if r.description.is_empty() {
                     String::new()
                 } else {
@@ -568,7 +578,9 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     Span::styled(format!("{ts} "), Style::default().fg(MUTED)),
                     Span::styled(
                         format!("[{:^4}] ", n.level),
-                        Style::default().fg(level_color).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(level_color)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(n.text.clone(), Style::default().fg(TEXT)),
                 ]));
@@ -664,7 +676,10 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Paragraph::new(Line::from(vec![
                     Span::styled(
                         format!(" {} ", toast.title),
-                        Style::default().fg(BG).bg(color).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(BG)
+                            .bg(color)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!(" {}", toast.body), Style::default().fg(TEXT)),
                 ]))
@@ -679,17 +694,25 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     // Composer input box (always normal — room creation uses its own small popup).
     let placeholder = match &state.selected {
-        SelectedConversation::SystemLog => "Type / for commands, /connect USER, or click sidebar...",
+        SelectedConversation::SystemLog => {
+            "Type / for commands, /connect USER, or click sidebar..."
+        }
         _ => "Type a message, @ to mention, or / for commands (Enter to send)...",
     };
     let composer_line = if state.input.is_empty() {
         Line::from(vec![
-            Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "> ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(placeholder, Style::default().fg(MUTED)),
         ])
     } else {
         Line::from(vec![
-            Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "> ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(&state.input, Style::default().fg(TEXT)),
         ])
     };
@@ -704,7 +727,7 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     );
 
     // Position terminal cursor inside composer unless the room-creation popup owns it.
-    if state.pending_room_create.is_none() && !state.pending_room_name {
+    if !state.room_prompt_active() {
         let inner_x = chunks[composer_idx].x + 3;
         let inner_y = chunks[composer_idx].y + 1;
         let cursor_chars = state.input[..state.cursor_pos].chars().count() as u16;
@@ -774,7 +797,10 @@ fn render_message_lines<'a>(out: &mut Vec<Line<'a>>, state: &'a AppState) {
 
         let mut spans = vec![
             Span::styled(format!("{ts} "), Style::default().fg(MUTED)),
-            Span::styled(format!("[{short_id}] "), Style::default().fg(Color::Rgb(80, 90, 112))),
+            Span::styled(
+                format!("[{short_id}] "),
+                Style::default().fg(Color::Rgb(80, 90, 112)),
+            ),
             Span::styled(
                 format!("{}: ", msg.sender_name),
                 Style::default().fg(name_color).add_modifier(Modifier::BOLD),
@@ -849,10 +875,7 @@ fn render_right_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         }
         _ => {
             for p in state.sorted_peers() {
-                let rtt = p
-                    .rtt_ms
-                    .map(|ms| format!(" {ms}ms"))
-                    .unwrap_or_default();
+                let rtt = p.rtt_ms.map(|ms| format!(" {ms}ms")).unwrap_or_default();
                 mem_lines.push(Line::from(vec![
                     Span::styled(
                         if p.online { "● " } else { "○ " },
@@ -871,7 +894,10 @@ fn render_right_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Paragraph::new(mem_lines)
             .block(
                 Block::default()
-                    .title(Span::styled(" MEMBERS ", Style::default().fg(MUTED).add_modifier(Modifier::BOLD)))
+                    .title(Span::styled(
+                        " MEMBERS ",
+                        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+                    ))
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(BORDER))
                     .style(Style::default().bg(SIDEBAR_BG)),
@@ -918,7 +944,10 @@ fn render_right_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Paragraph::new(tx_lines)
             .block(
                 Block::default()
-                    .title(Span::styled(" DROPS ", Style::default().fg(MUTED).add_modifier(Modifier::BOLD)))
+                    .title(Span::styled(
+                        " DROPS ",
+                        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+                    ))
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(BORDER))
                     .style(Style::default().bg(SIDEBAR_BG)),
@@ -951,16 +980,25 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             },
             Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("| {}", state.status_hint), Style::default().fg(MUTED)),
+        Span::styled(
+            format!("| {}", state.status_hint),
+            Style::default().fg(MUTED),
+        ),
     ]);
-    frame.render_widget(Paragraph::new(bar).style(Style::default().bg(SIDEBAR_BG)), area);
+    frame.render_widget(
+        Paragraph::new(bar).style(Style::default().bg(SIDEBAR_BG)),
+        area,
+    );
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     let popup = centered_rect(76, 80, area);
     frame.render_widget(Clear, popup);
     let lines = vec![
-        Line::from(Span::styled("OFFCORD COMMANDS & SHORTCUTS", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(
+            "OFFCORD COMMANDS & SHORTCUTS",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
         Line::from(""),
         Line::from("  F12 / Ctrl+P      Toggle Phoenix Mode (System Monitor disguise)"),
         Line::from("  Alt+A             Toggle Anonymous Mode (hide your name from peers)"),
@@ -979,20 +1017,21 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /msg USER TEXT    Send encrypted direct message"),
         Line::from("  /create ROOM [C]  Create a private room (prompts for secret code)"),
         Line::from("  /room CODE        Join a private room using its secret code"),
-        Line::from("  /join ROOM [CODE] Request to join a room by name & secret code"),
+        Line::from("  /join [ROOM]      Join a room (asks for name & password if omitted)"),
+        Line::from("  /clear            Clear local message history of this chat/room"),
         Line::from("  /invite USER      Invite a peer to the active room"),
         Line::from("  /kick USER        Remove member & rotate room key (host only)"),
         Line::from("  /leave            Leave the current room"),
         Line::from("  /deletechannel [ROOM]  Delete a channel you host (asks to confirm)"),
-        Line::from("  /file PATH        Offer a file to the current DM peer"),
+        Line::from("  /file PATH [PW]   Share a file (optional view password)"),
         Line::from("  /accept ID        Accept incoming file transfer"),
         Line::from("  /reject ID        Reject incoming file transfer"),
         Line::from("  /pause ID         Pause active file transfer"),
         Line::from("  /resume ID        Resume paused file transfer"),
         Line::from("  /cancel ID        Cancel file transfer"),
         Line::from("  /drops            Browse & view received file drops"),
-        Line::from("  /view ID|NAME     Preview a received text file in terminal"),
-        Line::from("  /open ID|NAME     Open a received file in system viewer"),
+        Line::from("  /view ID|NAME     Preview a received text file (asks password)"),
+        Line::from("  /open ID|NAME     View received file or open it externally"),
         Line::from("  /edit ID TEXT     Edit your message (prefix ID shown in [brackets])"),
         Line::from("  /delete ID        Delete your message"),
         Line::from("  /react ID EMOJI   Add reaction to message"),
@@ -1005,7 +1044,10 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /phoenix [THEME]  Enter Phoenix (monitor|file_manager|network|editor)"),
         Line::from("  /quit             Exit Offcord"),
         Line::from(""),
-        Line::from(Span::styled("Press Esc or F1 to close.", Style::default().fg(MUTED))),
+        Line::from(Span::styled(
+            "Press Esc or F1 to close.",
+            Style::default().fg(MUTED),
+        )),
     ];
     frame.render_widget(
         Paragraph::new(lines)
@@ -1025,25 +1067,70 @@ fn render_settings_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
     let popup = centered_rect(64, 60, area);
     frame.render_widget(Clear, popup);
     let lines = vec![
-        Line::from(Span::styled("OFFCORD SETTINGS", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(
+            "OFFCORD SETTINGS",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
         Line::from(""),
         Line::from(format!("Username:          {}", state.identity.username)),
         Line::from(format!("Device name:       {}", state.identity.device_name)),
-        Line::from(format!("Installation ID:   {}", state.identity.installation_id)),
-        Line::from(format!("Fingerprint:       {}", state.identity.short_fingerprint())),
-        Line::from(format!("TCP Port:          {}", state.config.network.tcp_port)),
-        Line::from(format!("Discovery Port:    {}", state.config.network.discovery_port)),
-        Line::from(format!("TLS Required:      {}", state.config.security.require_tls)),
-        Line::from(format!("E2EE Enabled:      {}", state.config.security.require_e2ee)),
-        Line::from(format!("Encrypt at rest:   {}", state.config.storage.encrypt_at_rest)),
-        Line::from(format!("Download dir:      {}", state.config.transfer.download_dir.display())),
-        Line::from(format!("Max file size:     {}", format_bytes(state.config.transfer.max_file_size_bytes))),
-        Line::from(format!("Phoenix enabled:   {}", state.config.phoenix.enabled)),
-        Line::from(format!("Phoenix theme:     {}", state.phoenix.state.theme.as_str())),
-        Line::from(format!("Phoenix key:       {} (fallback: {})", state.config.phoenix.activation_key, state.config.phoenix.fallback_key)),
-        Line::from(format!("Auto-update:       {} (every {}m)", state.config.update.auto_update, state.config.update.check_interval_mins)),
+        Line::from(format!(
+            "Installation ID:   {}",
+            state.identity.installation_id
+        )),
+        Line::from(format!(
+            "Fingerprint:       {}",
+            state.identity.short_fingerprint()
+        )),
+        Line::from(format!(
+            "TCP Port:          {}",
+            state.config.network.tcp_port
+        )),
+        Line::from(format!(
+            "Discovery Port:    {}",
+            state.config.network.discovery_port
+        )),
+        Line::from(format!(
+            "TLS Required:      {}",
+            state.config.security.require_tls
+        )),
+        Line::from(format!(
+            "E2EE Enabled:      {}",
+            state.config.security.require_e2ee
+        )),
+        Line::from(format!(
+            "Encrypt at rest:   {}",
+            state.config.storage.encrypt_at_rest
+        )),
+        Line::from(format!(
+            "Download dir:      {}",
+            state.config.transfer.download_dir.display()
+        )),
+        Line::from(format!(
+            "Max file size:     {}",
+            format_bytes(state.config.transfer.max_file_size_bytes)
+        )),
+        Line::from(format!(
+            "Phoenix enabled:   {}",
+            state.config.phoenix.enabled
+        )),
+        Line::from(format!(
+            "Phoenix theme:     {}",
+            state.phoenix.state.theme.as_str()
+        )),
+        Line::from(format!(
+            "Phoenix key:       {} (fallback: {})",
+            state.config.phoenix.activation_key, state.config.phoenix.fallback_key
+        )),
+        Line::from(format!(
+            "Auto-update:       {} (every {}m)",
+            state.config.update.auto_update, state.config.update.check_interval_mins
+        )),
         Line::from(""),
-        Line::from(Span::styled("Press Esc to close.", Style::default().fg(MUTED))),
+        Line::from(Span::styled(
+            "Press Esc to close.",
+            Style::default().fg(MUTED),
+        )),
     ];
     frame.render_widget(
         Paragraph::new(lines).block(
@@ -1139,10 +1226,7 @@ fn render_connect_request_overlay(frame: &mut Frame<'_>, area: Rect, state: &App
         Span::raw("     "),
         Span::styled(
             " [ N / Esc ] Decline ",
-            Style::default()
-                .bg(RED)
-                .fg(BG)
-                .add_modifier(Modifier::BOLD),
+            Style::default().bg(RED).fg(BG).add_modifier(Modifier::BOLD),
         ),
     ]));
 
@@ -1151,6 +1235,58 @@ fn render_connect_request_overlay(frame: &mut Frame<'_>, area: Rect, state: &App
             .alignment(ratatui::layout::Alignment::Center)
             .wrap(Wrap { trim: true }),
         inner,
+    );
+}
+
+/// Password prompt shown before viewing/opening a protected file drop.
+fn render_file_password(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let Some((drop, _)) = state.pending_open_drop.as_ref() else {
+        return;
+    };
+    let popup = popup_rect(60, 9, area);
+    frame.render_widget(Clear, popup);
+    let value = if state.file_password_input.is_empty() {
+        Span::styled("Enter password...", Style::default().fg(MUTED))
+    } else {
+        Span::styled(
+            "•".repeat(state.file_password_input.chars().count()),
+            Style::default().fg(TEXT),
+        )
+    };
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("Unlock {}", truncate_chars(&drop.file_name, 44)),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![Span::styled("* ", Style::default().fg(AMBER)), value]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "This file was shared with a password.",
+            Style::default().fg(MUTED),
+        )),
+        Line::from(Span::styled(
+            " [Enter] Unlock    [Esc] Cancel ",
+            Style::default().fg(AMBER),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(ratatui::layout::Alignment::Center)
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .title(Span::styled(
+                        " FILE PASSWORD ",
+                        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                    ))
+                    .title_alignment(ratatui::layout::Alignment::Center)
+                    .borders(Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(Style::default().fg(AMBER))
+                    .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
+            ),
+        popup,
     );
 }
 
@@ -1183,10 +1319,7 @@ fn render_delete_confirm(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Style::default().bg(RED).fg(BG).add_modifier(Modifier::BOLD),
             ),
             Span::raw("   "),
-            Span::styled(
-                " [ N / Esc ] Cancel ",
-                Style::default().bg(BORDER).fg(TEXT),
-            ),
+            Span::styled(" [ N / Esc ] Cancel ", Style::default().bg(BORDER).fg(TEXT)),
         ]),
     ];
     frame.render_widget(
@@ -1231,10 +1364,82 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// Small centered dialog for creating a private room (name, then masked secret code).
+/// Small centered dialog for creating or joining a room (name, then masked code).
 /// Rendered above the workspace so the message composer stays untouched.
-fn render_room_create_popup(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let (title, border, lines) = if let Some(ref room_name) = state.pending_room_create {
+fn render_room_prompt_popup(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let (title, border, lines) = if state.pending_join_name {
+        let value = if state.input.is_empty() {
+            Line::from(vec![
+                Span::styled("# ", Style::default().fg(GREEN)),
+                Span::styled("e.g. linux", Style::default().fg(MUTED)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("# ", Style::default().fg(GREEN)),
+                Span::styled(&state.input, Style::default().fg(TEXT)),
+            ])
+        };
+        (
+            " JOIN ROOM ",
+            GREEN,
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Room name to join:",
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                )),
+                value,
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Next you'll enter the room password / secret code.",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled(
+                    " [Enter] Continue    [Esc] Cancel ",
+                    Style::default().fg(GREEN),
+                )),
+            ],
+        )
+    } else if let Some(ref room_name) = state.pending_room_join {
+        let value = if state.input.is_empty() {
+            Line::from(vec![
+                Span::styled("* ", Style::default().fg(AMBER)),
+                Span::styled(
+                    "Enter password (or Enter to skip)...",
+                    Style::default().fg(MUTED),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("* ", Style::default().fg(AMBER)),
+                Span::styled(
+                    "•".repeat(state.input.chars().count()),
+                    Style::default().fg(TEXT),
+                ),
+            ])
+        };
+        (
+            " JOIN ROOM ",
+            AMBER,
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("Password / secret code for #{room_name}:"),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                )),
+                value,
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Leave empty and press Enter to request joining without a password.",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled(
+                    " [Enter] Join room    [Esc] Cancel ",
+                    Style::default().fg(AMBER),
+                )),
+            ],
+        )
+    } else if let Some(ref room_name) = state.pending_room_create {
         let value = if state.input.is_empty() {
             Line::from(vec![
                 Span::styled("* ", Style::default().fg(AMBER)),
@@ -1243,7 +1448,10 @@ fn render_room_create_popup(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         } else {
             Line::from(vec![
                 Span::styled("* ", Style::default().fg(AMBER)),
-                Span::styled("•".repeat(state.input.chars().count()), Style::default().fg(TEXT)),
+                Span::styled(
+                    "•".repeat(state.input.chars().count()),
+                    Style::default().fg(TEXT),
+                ),
             ])
         };
         (
@@ -1370,6 +1578,14 @@ fn render_drops_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 ),
                 Span::styled(format!("[{short}] "), Style::default().fg(CYAN)),
                 Span::styled(
+                    if d.password_hash.is_some() {
+                        "[pw] "
+                    } else {
+                        ""
+                    },
+                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
                     truncate_chars(&d.file_name, 40),
                     Style::default()
                         .fg(if selected { TEXT } else { MUTED })
@@ -1410,20 +1626,18 @@ fn render_drops_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     )));
 
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: true })
-            .block(
-                Block::default()
-                    .title(Span::styled(
-                        " COMPLETED DROPS ",
-                        Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-                    ))
-                    .title_alignment(ratatui::layout::Alignment::Center)
-                    .borders(Borders::ALL)
-                    .border_type(ratatui::widgets::BorderType::Rounded)
-                    .border_style(Style::default().fg(CYAN))
-                    .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
-            ),
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            Block::default()
+                .title(Span::styled(
+                    " COMPLETED DROPS ",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ))
+                .title_alignment(ratatui::layout::Alignment::Center)
+                .borders(Borders::ALL)
+                .border_type(ratatui::widgets::BorderType::Rounded)
+                .border_style(Style::default().fg(CYAN))
+                .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
+        ),
         popup,
     );
 }

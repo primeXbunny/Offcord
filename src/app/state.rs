@@ -34,6 +34,17 @@ pub enum OverlayView {
     FileText,
     /// Confirmation dialog before deleting a channel.
     ConfirmDelete,
+    /// Password prompt before viewing/opening a protected file drop.
+    FilePassword,
+}
+
+/// What to do with a received file once its password (if any) is confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAction {
+    /// In-terminal text preview only.
+    View,
+    /// Text preview when possible, otherwise the system viewer.
+    Open,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +63,8 @@ pub struct DropEntry {
     pub file_size: u64,
     pub sha256: String,
     pub direction: String,
+    /// Argon2id hash required to view the file, when the sender set a password.
+    pub password_hash: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -134,6 +147,10 @@ pub struct AppState {
     pub pending_room_name: bool,
     /// When set, the next Enter creates a room with this name using the typed secret code.
     pub pending_room_create: Option<String>,
+    /// When set, the next Enter stores the room name to join and prompts for its password.
+    pub pending_join_name: bool,
+    /// When set, the next Enter joins this room using the typed password/secret code.
+    pub pending_room_join: Option<String>,
     /// Selected index inside the `/` command autocomplete popup.
     pub cmd_menu_selected: usize,
     /// Temporarily hides the `/` autocomplete popup after Esc until input changes.
@@ -158,6 +175,10 @@ pub struct AppState {
     pub pending_connect_popup: bool,
     /// Room awaiting host confirmation before deletion (`OverlayView::ConfirmDelete`).
     pub pending_delete_room: Option<Uuid>,
+    /// Drop awaiting password entry, plus what to do once it is confirmed.
+    pub pending_open_drop: Option<(DropEntry, OpenAction)>,
+    /// Masked password buffer for `OverlayView::FilePassword`.
+    pub file_password_input: String,
     /// Selected index inside the completed Drops popup.
     pub drops_selected: usize,
     /// In-terminal text preview shown when `overlay == OverlayView::FileText`.
@@ -256,6 +277,8 @@ impl AppState {
             last_typing_sent: None,
             pending_room_name: false,
             pending_room_create: None,
+            pending_join_name: false,
+            pending_room_join: None,
             cmd_menu_selected: 0,
             cmd_menu_dismissed: false,
             request_manual_update: false,
@@ -268,6 +291,8 @@ impl AppState {
             pending_outgoing_connects: HashMap::new(),
             pending_connect_popup: false,
             pending_delete_room: None,
+            pending_open_drop: None,
+            file_password_input: String::new(),
             drops_selected: 0,
             file_preview: None,
             discovered_at: HashMap::new(),
@@ -284,7 +309,8 @@ impl AppState {
             overlay: OverlayView::None,
             anonymous_mode: false,
             should_quit: false,
-            status_hint: "#global (auto-joined) • /help for commands • F12: Phoenix Mode".to_string(),
+            status_hint: "#global (auto-joined) • /help for commands • F12: Phoenix Mode"
+                .to_string(),
         };
 
         state.push_notice(
@@ -293,7 +319,11 @@ impl AppState {
         );
         state.push_notice(
             "SEC",
-            format!("Device ID: {} | Fingerprint: {}", state.identity.installation_id, state.identity.short_fingerprint()),
+            format!(
+                "Device ID: {} | Fingerprint: {}",
+                state.identity.installation_id,
+                state.identity.short_fingerprint()
+            ),
         );
         state.select_conversation(SelectedConversation::Room(GLOBAL_ROOM_ID));
         state
@@ -372,6 +402,14 @@ impl AppState {
         self.select_conversation(current);
     }
 
+    /// True while a create/join room popup owns the keyboard.
+    pub fn room_prompt_active(&self) -> bool {
+        self.pending_room_name
+            || self.pending_room_create.is_some()
+            || self.pending_join_name
+            || self.pending_room_join.is_some()
+    }
+
     pub fn online_peer_count(&self) -> usize {
         self.peers.values().filter(|p| p.online).count()
     }
@@ -379,9 +417,12 @@ impl AppState {
     pub fn sorted_peers(&self) -> Vec<&PeerEntry> {
         let mut list: Vec<&PeerEntry> = self.peers.values().collect();
         list.sort_by(|a, b| {
-            b.online
-                .cmp(&a.online)
-                .then_with(|| a.identity.username.to_lowercase().cmp(&b.identity.username.to_lowercase()))
+            b.online.cmp(&a.online).then_with(|| {
+                a.identity
+                    .username
+                    .to_lowercase()
+                    .cmp(&b.identity.username.to_lowercase())
+            })
         });
         list
     }
@@ -401,6 +442,7 @@ impl AppState {
                 file_size: t.file_size,
                 sha256: t.sha256,
                 direction: t.direction,
+                password_hash: t.password_hash,
                 updated_at: t.updated_at,
             })
             .filter(|d| d.file_path.is_file())
@@ -430,10 +472,7 @@ impl AppState {
 
     /// Matching `@mention` suggestions for the token currently being typed.
     pub fn mention_candidates(&self) -> Vec<String> {
-        if self.overlay != OverlayView::None
-            || self.pending_room_name
-            || self.pending_room_create.is_some()
-            || self.cmd_menu_dismissed
+        if self.overlay != OverlayView::None || self.room_prompt_active() || self.cmd_menu_dismissed
         {
             return Vec::new();
         }
@@ -552,8 +591,10 @@ impl AppState {
         self.cursor_pos = 0;
         self.history_idx = None;
         let is_secret = self.pending_room_create.is_some()
+            || self.pending_room_join.is_some()
             || text.trim_start().to_lowercase().starts_with("/room ")
-            || text.trim_start().to_lowercase().starts_with("/create ");
+            || text.trim_start().to_lowercase().starts_with("/create ")
+            || text.trim_start().to_lowercase().starts_with("/join ");
         if !text.trim().is_empty() && !is_secret {
             self.input_history.push(text.clone());
             if self.input_history.len() > 100 {

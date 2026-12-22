@@ -6,7 +6,9 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::app::state::{AppState, DropEntry, FilePreview, OverlayView, SelectedConversation};
+use crate::app::state::{
+    AppState, DropEntry, FilePreview, OpenAction, OverlayView, SelectedConversation,
+};
 use crate::config::DEFAULT_TCP_PORT;
 use crate::identity::PeerTrust;
 use crate::messaging::{seal_delete, seal_direct_edit, seal_direct_message};
@@ -14,7 +16,9 @@ use crate::network::diagnostics::format_bytes;
 use crate::network::NetworkCommand;
 use crate::phoenix::PhoenixTheme;
 use crate::protocol::{Packet, ANONYMOUS_DISPLAY_NAME};
-use crate::rooms::{seal_global_message, seal_room_message, RoomStateBackend, GLOBAL_ROOM_ID, GLOBAL_ROOM_NAME};
+use crate::rooms::{
+    seal_global_message, seal_room_message, RoomStateBackend, GLOBAL_ROOM_ID, GLOBAL_ROOM_NAME,
+};
 use crate::security::{validate_room_name, validate_text_message};
 use crate::storage::StoredMessage;
 use crate::transfer::{TransferDirection, TransferState};
@@ -284,11 +288,7 @@ pub async fn send_room_text(
     Ok(())
 }
 
-pub fn create_room_with_code(
-    state: &mut AppState,
-    name: String,
-    secret_code: &str,
-) -> Result<()> {
+pub fn create_room_with_code(state: &mut AppState, name: String, secret_code: &str) -> Result<()> {
     let code = secret_code.trim();
     if code.is_empty() {
         state.push_notice("ERR", "Secret code cannot be empty. Press Esc to cancel.");
@@ -302,13 +302,12 @@ pub fn create_room_with_code(
         Some(code),
     )?;
     state.storage.save_room(&room.to_stored())?;
-    state.storage.upsert_room_member(
-        room.room_id,
-        state.identity.installation_id,
-        "host",
-    )?;
+    state
+        .storage
+        .upsert_room_member(room.room_id, state.identity.installation_id, "host")?;
     state.select_conversation(SelectedConversation::Room(room.room_id));
-    state.status_hint = format!("Created #{name} — share the secret code so members can run /room <code>");
+    state.status_hint =
+        format!("Created #{name} — share the secret code so members can run /room <code>");
     state.push_notice(
         "OK",
         format!("Created room #{name}. Members can join with /room <secret-code>."),
@@ -380,6 +379,86 @@ pub fn load_text_preview(path: &Path) -> Result<Option<Vec<String>>> {
     Ok(Some(lines))
 }
 
+/// Splits `/file` arguments into `(path, password)`.
+/// Supports `/file <path> --password <PW>` and `/file "<path with spaces>" <PW>`.
+pub fn parse_file_args(arg1: &str, rest: &str) -> (String, Option<String>) {
+    let joined = if rest.is_empty() {
+        arg1.to_string()
+    } else {
+        format!("{arg1} {rest}")
+    };
+    let trimmed = joined.trim();
+    if let Some(idx) = trimmed.find(" --password ") {
+        let path = trimmed[..idx].trim().to_string();
+        let pw = trimmed[idx + " --password ".len()..].trim().to_string();
+        return (path, if pw.is_empty() { None } else { Some(pw) });
+    }
+    let first = trimmed.chars().next();
+    if let Some(q @ ('"' | '\'')) = first {
+        if let Some(end) = trimmed[1..].find(q) {
+            let path = trimmed[..end + 2].to_string();
+            let pw = trimmed[end + 2..].trim().to_string();
+            return (path, if pw.is_empty() { None } else { Some(pw) });
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Opens a received drop, first asking for its password when one was set.
+pub fn request_open_drop(state: &mut AppState, drop: DropEntry, action: OpenAction) {
+    if drop.password_hash.is_some() {
+        state.file_password_input.clear();
+        state.pending_open_drop = Some((drop, action));
+        state.overlay = OverlayView::FilePassword;
+        state.status_hint = "Enter the file password (Esc to cancel)".to_string();
+    } else {
+        open_drop_with_action(state, &drop, action);
+    }
+}
+
+/// Verifies the typed password and opens the pending drop when it matches.
+pub fn submit_file_password(state: &mut AppState) {
+    let password = std::mem::take(&mut state.file_password_input);
+    let Some((drop, action)) = state.pending_open_drop.take() else {
+        state.overlay = OverlayView::None;
+        return;
+    };
+    let ok = drop
+        .password_hash
+        .as_deref()
+        .map(|hash| crate::security::verify_password_argon2(&password, hash))
+        .unwrap_or(true);
+    if ok {
+        state.overlay = OverlayView::None;
+        open_drop_with_action(state, &drop, action);
+    } else {
+        state.pending_open_drop = Some((drop, action));
+        state.status_hint = "Wrong file password (Esc to cancel)".to_string();
+        state.push_notice(
+            "ERR",
+            "Wrong password for this file. Try again or press Esc.",
+        );
+    }
+}
+
+pub fn cancel_file_password(state: &mut AppState) {
+    state.pending_open_drop = None;
+    state.file_password_input.clear();
+    state.overlay = OverlayView::None;
+    state.status_hint = "Cancelled opening file".to_string();
+}
+
+/// `View` only previews text; `Open` previews text and falls back to the system viewer.
+pub fn open_drop_with_action(state: &mut AppState, drop: &DropEntry, action: OpenAction) {
+    match action {
+        OpenAction::View => view_drop_in_tui(state, drop),
+        OpenAction::Open => match load_text_preview(&drop.file_path) {
+            Ok(Some(_)) => view_drop_in_tui(state, drop),
+            _ => open_drop_externally(state, drop),
+        },
+    }
+}
+
 /// Find a completed Drop by transfer-ID prefix or file-name substring.
 pub fn find_drop(state: &AppState, query: &str) -> Option<DropEntry> {
     let q = query.trim().to_lowercase();
@@ -417,7 +496,11 @@ pub fn open_drop_externally(state: &mut AppState, drop: &DropEntry) {
     match open_file_externally(&drop.file_path) {
         Ok(()) => state.push_notice(
             "OK",
-            format!("Opened {} in your system viewer: {}", drop.file_name, drop.file_path.display()),
+            format!(
+                "Opened {} in your system viewer: {}",
+                drop.file_name,
+                drop.file_path.display()
+            ),
         ),
         Err(e) => state.push_notice(
             "ERR",
@@ -528,7 +611,10 @@ async fn handle_slash_command(
             let mut disc_list: Vec<_> = state.discovered.values().cloned().collect();
             disc_list.sort_by_key(|d| d.username.to_lowercase());
             if lines.is_empty() && disc_list.is_empty() {
-                state.push_notice("INFO", "No peers found yet. Use /connect <USER|IP> or check Wi-Fi isolation.");
+                state.push_notice(
+                    "INFO",
+                    "No peers found yet. Use /connect <USER|IP> or check Wi-Fi isolation.",
+                );
             }
             for (level, text) in lines {
                 state.push_notice(level, text);
@@ -590,7 +676,8 @@ async fn handle_slash_command(
                         peer.identity.username
                     ),
                 );
-                state.status_hint = format!("Waiting for @{} to respond...", peer.identity.username);
+                state.status_hint =
+                    format!("Waiting for @{} to respond...", peer.identity.username);
                 return Ok(());
             }
 
@@ -654,7 +741,9 @@ async fn handle_slash_command(
                     _ => None,
                 }
             } else {
-                state.find_peer_by_query(arg1).map(|p| p.identity.installation_id)
+                state
+                    .find_peer_by_query(arg1)
+                    .map(|p| p.identity.installation_id)
             };
             if let Some(pid) = target {
                 let _ = net_cmd
@@ -712,9 +801,8 @@ async fn handle_slash_command(
             if rest.is_empty() {
                 // Prompt interactively for a secret code (masked in a small popup).
                 state.pending_room_create = Some(name.clone());
-                state.status_hint = format!(
-                    "Enter secret code for #{name} and press Enter (Esc to cancel)"
-                );
+                state.status_hint =
+                    format!("Enter secret code for #{name} and press Enter (Esc to cancel)");
             } else {
                 create_room_with_code(state, name, rest)?;
             }
@@ -747,12 +835,16 @@ async fn handle_slash_command(
             let _ = net_cmd
                 .send(NetworkCommand::BroadcastPacket { packet: pkt })
                 .await;
-            state.status_hint =
-                "Joining room with secret code — waiting for room host...".into();
+            state.status_hint = "Joining room with secret code — waiting for room host...".into();
         }
         "/join" => {
             if arg1.is_empty() {
-                state.push_notice("ERR", "Usage: /join <ROOM_NAME> [PASSWORD]");
+                // Ask for room name and password in small popups instead of message area.
+                state.pending_join_name = true;
+                state.input.clear();
+                state.cursor_pos = 0;
+                state.status_hint =
+                    "Enter the room name to join (Enter to continue, Esc to cancel)".to_string();
                 return Ok(());
             }
             let needle = arg1.trim_start_matches('#');
@@ -792,7 +884,40 @@ async fn handle_slash_command(
                 let _ = net_cmd
                     .send(NetworkCommand::BroadcastPacket { packet: pkt })
                     .await;
-                state.push_notice("INFO", format!("Sent join request for #{needle} to connected peers."));
+                state.push_notice(
+                    "INFO",
+                    format!("Sent join request for #{needle} to connected peers."),
+                );
+            }
+        }
+        "/clear" => {
+            let conv_id = match &state.selected {
+                SelectedConversation::DirectPeer(id) | SelectedConversation::Room(id) => *id,
+                SelectedConversation::SystemLog => {
+                    state.push_notice("ERR", "Switch to a chat or room to clear its history.");
+                    return Ok(());
+                }
+            };
+            match state.storage.clear_conversation(conv_id) {
+                Ok(n) => {
+                    state.messages.clear();
+                    if let SelectedConversation::DirectPeer(pid) = state.selected {
+                        if let Some(p) = state.peers.get_mut(&pid) {
+                            p.unread = 0;
+                        }
+                    }
+                    if state.selected == SelectedConversation::Room(GLOBAL_ROOM_ID) {
+                        state.global_unread = 0;
+                    }
+                    state.push_notice(
+                        "OK",
+                        format!(
+                            "Cleared {n} messages from this conversation (local history only)."
+                        ),
+                    );
+                    state.status_hint = "Conversation history cleared".to_string();
+                }
+                Err(e) => state.push_notice("ERR", format!("Clear failed: {e}")),
             }
         }
         "/leave" => {
@@ -987,15 +1112,24 @@ async fn handle_slash_command(
             );
         }
         "/file" => {
-            let raw_path = if rest.is_empty() {
-                arg1.to_string()
-            } else {
-                format!("{arg1} {rest}")
-            };
+            let (raw_path, password) = parse_file_args(arg1, rest);
             if raw_path.trim().is_empty() {
-                state.push_notice("ERR", "Usage: /file <PATH>");
+                state.push_notice(
+                    "ERR",
+                    "Usage: /file <PATH> [PASSWORD]  (quote paths with spaces)",
+                );
                 return Ok(());
             }
+            let password_hash = match password.as_deref().map(str::trim) {
+                Some(pw) if !pw.is_empty() => match crate::security::hash_password_argon2(pw) {
+                    Ok(h) => Some(h),
+                    Err(e) => {
+                        state.push_notice("ERR", format!("File password error: {e}"));
+                        return Ok(());
+                    }
+                },
+                _ => None,
+            };
             let path = expand_user_path(&raw_path);
             let my_id = state.identity.installation_id;
             let targets: Vec<(Uuid, String)> = match state.selected.clone() {
@@ -1014,9 +1148,10 @@ async fn handle_slash_command(
                     let member_ids: Option<Vec<Uuid>> = if room_id == GLOBAL_ROOM_ID {
                         None
                     } else {
-                        state.rooms.get_room(room_id).map(|r| {
-                            r.members.iter().map(|m| m.peer_id).collect()
-                        })
+                        state
+                            .rooms
+                            .get_room(room_id)
+                            .map(|r| r.members.iter().map(|m| m.peer_id).collect())
                     };
                     let mut out: Vec<(Uuid, String)> = state
                         .peers
@@ -1049,11 +1184,20 @@ async fn handle_slash_command(
             match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {}
                 Ok(_) => {
-                    state.push_notice("ERR", format!("File offer failed: {} is not a regular file", path.display()));
+                    state.push_notice(
+                        "ERR",
+                        format!(
+                            "File offer failed: {} is not a regular file",
+                            path.display()
+                        ),
+                    );
                     return Ok(());
                 }
                 Err(e) => {
-                    state.push_notice("ERR", format!("File offer failed: cannot read {}: {e}", path.display()));
+                    state.push_notice(
+                        "ERR",
+                        format!("File offer failed: cannot read {}: {e}", path.display()),
+                    );
                     return Ok(());
                 }
             }
@@ -1074,6 +1218,7 @@ async fn handle_slash_command(
                     peer_name,
                     &path,
                     Some(digest.clone()),
+                    password_hash.clone(),
                 ) {
                     Ok(t) => t,
                     Err(e) => {
@@ -1089,6 +1234,7 @@ async fn handle_slash_command(
                     sha256: t.sha256.clone(),
                     chunk_size: t.chunk_size,
                     resume_supported: true,
+                    password_hash: t.password_hash.clone(),
                 };
                 let _ = net_cmd
                     .send(NetworkCommand::SendPacket {
@@ -1218,10 +1364,8 @@ async fn handle_slash_command(
                     .await;
                 // If we are the sender, restart chunk delivery from `offset`.
                 if direction == TransferDirection::Send {
-                    crate::app::runtime::send_next_file_chunk(
-                        state, tid, peer_id, offset, net_cmd,
-                    )
-                    .await;
+                    crate::app::runtime::send_next_file_chunk(state, tid, peer_id, offset, net_cmd)
+                        .await;
                 }
                 state.status_hint = format!("Resumed transfer {}", &tid.to_string()[..6]);
             }
@@ -1255,7 +1399,7 @@ async fn handle_slash_command(
                 );
                 return Ok(());
             };
-            view_drop_in_tui(state, &drop);
+            request_open_drop(state, drop, OpenAction::View);
         }
         "/open" => {
             let query = if arg1.is_empty() { rest } else { arg1 };
@@ -1266,7 +1410,7 @@ async fn handle_slash_command(
                 );
                 return Ok(());
             };
-            open_drop_externally(state, &drop);
+            request_open_drop(state, drop, OpenAction::Open);
         }
         "/edit" => {
             if arg1.is_empty() || rest.is_empty() {
@@ -1403,7 +1547,8 @@ async fn handle_slash_command(
         "/history" => {
             state.reload_current_conversation();
             state.scroll_offset = 0;
-            state.status_hint = format!("Loaded {} messages from local SQLite", state.messages.len());
+            state.status_hint =
+                format!("Loaded {} messages from local SQLite", state.messages.len());
         }
         "/search" => {
             let query = if rest.is_empty() {
@@ -1417,13 +1562,18 @@ async fn handle_slash_command(
             }
             let hits = state.storage.search_messages(&query, 20)?;
             state.select_conversation(SelectedConversation::SystemLog);
-            state.push_notice("INFO", format!("Search results for '{query}': {} match(es)", hits.len()));
+            state.push_notice(
+                "INFO",
+                format!("Search results for '{query}': {} match(es)", hits.len()),
+            );
             for h in hits {
                 state.push_notice(
                     "INFO",
                     format!(
                         "{} {}: {}",
-                        h.timestamp.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"),
+                        h.timestamp
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M"),
                         h.sender_name,
                         h.content
                     ),
@@ -1507,7 +1657,10 @@ async fn handle_slash_command(
             state.should_quit = true;
         }
         _ => {
-            state.push_notice("ERR", format!("Unknown command '{cmd}'. Type /help for options."));
+            state.push_notice(
+                "ERR",
+                format!("Unknown command '{cmd}'. Type /help for options."),
+            );
         }
     }
     Ok(())
@@ -1564,10 +1717,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_args_split_path_and_optional_password() {
+        assert_eq!(
+            parse_file_args("/tmp/a.txt", ""),
+            ("/tmp/a.txt".to_string(), None)
+        );
+        assert_eq!(
+            parse_file_args("/tmp/a.txt", "--password pw"),
+            ("/tmp/a.txt".to_string(), Some("pw".to_string()))
+        );
+        // Quoted path followed by the password.
+        assert_eq!(
+            parse_file_args("\"my", "report.pdf\" hunter2"),
+            ("\"my report.pdf\"".to_string(), Some("hunter2".to_string()))
+        );
+        // Legacy unquoted paths with spaces still work (no password).
+        assert_eq!(
+            parse_file_args("my", "file.txt"),
+            ("my file.txt".to_string(), None)
+        );
+        // A bare --password with no value is treated as part of the path.
+        assert_eq!(
+            parse_file_args("file.txt", "--password"),
+            ("file.txt --password".to_string(), None)
+        );
+    }
+
+    #[test]
     fn upload_path_strips_quotes_and_expands_home() {
         let home = home_dir().expect("HOME should be available");
         assert_eq!(expand_user_path("~"), home);
-        assert_eq!(expand_user_path("~/Downloads/file.txt"), home.join("Downloads/file.txt"));
+        assert_eq!(
+            expand_user_path("~/Downloads/file.txt"),
+            home.join("Downloads/file.txt")
+        );
         assert_eq!(
             expand_user_path("\"/tmp/my file.bin\""),
             PathBuf::from("/tmp/my file.bin")

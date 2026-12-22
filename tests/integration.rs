@@ -242,7 +242,8 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
     fs::write(&src_file, &expected_bytes).unwrap();
 
     let mut tx_mgr = TransferManager::new(dir_a.path().to_path_buf(), 50 * 1024 * 1024, 32 * 1024);
-    let mut rx_mgr = TransferManager::new(dir_b.path().join("downloads"), 50 * 1024 * 1024, 32 * 1024);
+    let mut rx_mgr =
+        TransferManager::new(dir_b.path().join("downloads"), 50 * 1024 * 1024, 32 * 1024);
     let offer = tx_mgr
         .prepare_outgoing(id_b.installation_id, "Alex".into(), &src_file)
         .unwrap();
@@ -256,6 +257,7 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
                 sha256: offer.sha256.clone(),
                 chunk_size: offer.chunk_size,
                 resume_supported: true,
+                password_hash: None,
             },
         )
         .await
@@ -268,7 +270,7 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
                 Some(NetworkEvent::PacketReceived { from, packet }) = ev_rx_b.recv() => {
                     match packet {
                         Packet::FileOffer { transfer_id, file_name, file_size, sha256, chunk_size, .. } => {
-                            rx_mgr.register_incoming_offer(transfer_id, from, "Farhan".into(), &file_name, file_size, sha256, chunk_size).unwrap();
+                            rx_mgr.register_incoming_offer(transfer_id, from, "Farhan".into(), &file_name, file_size, sha256, chunk_size, None).unwrap();
                             rx_mgr.get_mut(transfer_id).unwrap().state = TransferState::Active;
                             mgr_b.send_packet(from, Packet::FileAccept { transfer_id, resume_offset: 0 }).await.unwrap();
                         }
@@ -322,12 +324,18 @@ async fn blocked_peer_cannot_connect() {
 
     let st_a = Storage::open(&dir_a.path().join("a.db"), true, None).unwrap();
     let st_b = Storage::open(&dir_b.path().join("b.db"), true, None).unwrap();
-    let id_a = st_a.load_or_create_identity("BlockedUser", "host-a").unwrap();
+    let id_a = st_a
+        .load_or_create_identity("BlockedUser", "host-a")
+        .unwrap();
     let id_b = st_b.load_or_create_identity("Defender", "host-b").unwrap();
 
     // Defender blocks A before A connects.
-    st_b.upsert_peer(&id_a.to_public(), offcord::identity::PeerTrust::Blocked, None)
-        .unwrap();
+    st_b.upsert_peer(
+        &id_a.to_public(),
+        offcord::identity::PeerTrust::Blocked,
+        None,
+    )
+    .unwrap();
     st_b.block_peer(id_a.installation_id, "untrusted").unwrap();
 
     let cancel = CancellationToken::new();
@@ -340,10 +348,34 @@ async fn blocked_peer_cannot_connect() {
         ..NetworkConfig::default()
     };
 
-    let mgr_a = NetworkManager::start(id_a, net_cfg.clone(), st_a, true, 30, 2 * 1024 * 1024, ev_tx_a, cancel.clone()).await.unwrap();
-    let mgr_b = NetworkManager::start(id_b, net_cfg, st_b, true, 30, 2 * 1024 * 1024, ev_tx_b, cancel.clone()).await.unwrap();
+    let mgr_a = NetworkManager::start(
+        id_a,
+        net_cfg.clone(),
+        st_a,
+        true,
+        30,
+        2 * 1024 * 1024,
+        ev_tx_a,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let mgr_b = NetworkManager::start(
+        id_b,
+        net_cfg,
+        st_b,
+        true,
+        30,
+        2 * 1024 * 1024,
+        ev_tx_b,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
 
-    let addr = format!("127.0.0.1:{}", mgr_b.local_addr.port()).parse().unwrap();
+    let addr = format!("127.0.0.1:{}", mgr_b.local_addr.port())
+        .parse()
+        .unwrap();
     mgr_a.connect(addr).await.unwrap();
 
     let rejected = timeout(Duration::from_secs(5), async {

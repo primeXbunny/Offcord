@@ -71,6 +71,8 @@ pub struct StoredTransfer {
     pub bytes_transferred: u64,
     pub sha256: String,
     pub state: String,
+    /// Argon2id PHC hash when the sender password-protected the file for viewing.
+    pub password_hash: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -158,8 +160,9 @@ impl Storage {
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&nonce_vec);
         match aead_decrypt(key, stored, &nonce, STORAGE_AAD) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .unwrap_or_else(|_| "[corrupted UTF-8 payload]".to_string()),
+            Ok(bytes) => {
+                String::from_utf8(bytes).unwrap_or_else(|_| "[corrupted UTF-8 payload]".to_string())
+            }
             Err(_) => "[decryption failed — wrong key or corrupted record]".to_string(),
         }
     }
@@ -187,7 +190,17 @@ impl Storage {
 
     pub fn load_identity(&self) -> Result<Option<LocalIdentity>> {
         let conn = self.conn.lock().unwrap();
-        let row: Option<(String, String, String, String, String, Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64)> = conn
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            Vec<u8>,
+            Vec<u8>,
+            Option<Vec<u8>>,
+            i64,
+        )> = conn
             .query_row(
                 "SELECT installation_id, username, device_name, status, description,
                         ed25519_secret, x25519_secret, nonce, encrypted
@@ -210,7 +223,18 @@ impl Storage {
             .optional()?;
         drop(conn);
 
-        let Some((id_str, username, device_name, status, description, ed_blob, x_blob, nonce_opt, enc)) = row else {
+        let Some((
+            id_str,
+            username,
+            device_name,
+            status,
+            description,
+            ed_blob,
+            x_blob,
+            nonce_opt,
+            enc,
+        )) = row
+        else {
             return Ok(None);
         };
         let installation_id = Uuid::parse_str(&id_str).context("invalid stored installation_id")?;
@@ -430,7 +454,18 @@ impl Storage {
 
     pub fn get_peer(&self, peer_id: Uuid) -> Result<Option<StoredPeer>> {
         let conn = self.conn.lock().unwrap();
-        let row: Option<(String, String, String, String, String, Vec<u8>, Vec<u8>, String, Option<String>, String)> = conn
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            Vec<u8>,
+            Vec<u8>,
+            String,
+            Option<String>,
+            String,
+        )> = conn
             .query_row(
                 "SELECT peer_id, username, device_name, status, description,
                         ed25519_public, x25519_public, trust_state, last_addr, last_seen
@@ -559,7 +594,10 @@ impl Storage {
                  ORDER BY timestamp DESC
                  LIMIT ?2",
             )?;
-            let mapped = stmt.query_map(params![conversation_id.to_string(), limit as i64], read_msg_row)?;
+            let mapped = stmt.query_map(
+                params![conversation_id.to_string(), limit as i64],
+                read_msg_row,
+            )?;
             let mut v = Vec::new();
             for r in mapped {
                 v.push(r?);
@@ -598,7 +636,12 @@ impl Storage {
             .collect())
     }
 
-    pub fn update_message_status(&self, msg_id: Uuid, status: &str, peer_id: Option<Uuid>) -> Result<()> {
+    pub fn update_message_status(
+        &self,
+        msg_id: Uuid,
+        status: &str,
+        peer_id: Option<Uuid>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE messages SET delivery_status = ?1 WHERE msg_id = ?2",
@@ -608,7 +651,12 @@ impl Storage {
             conn.execute(
                 "INSERT OR REPLACE INTO message_receipts (msg_id, peer_id, status, updated_at)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![msg_id.to_string(), pid.to_string(), status, Utc::now().to_rfc3339()],
+                params![
+                    msg_id.to_string(),
+                    pid.to_string(),
+                    status,
+                    Utc::now().to_rfc3339()
+                ],
             )?;
         }
         Ok(())
@@ -623,6 +671,17 @@ impl Storage {
             params![stored_content, nonce_opt, enc as i64, msg_id.to_string()],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Permanently removes all locally stored messages for one conversation.
+    /// Returns the number of deleted rows.
+    pub fn clear_conversation(&self, conversation_id: Uuid) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM messages WHERE conversation_id = ?1",
+            params![conversation_id.to_string()],
+        )?;
+        Ok(changed)
     }
 
     pub fn delete_message(&self, msg_id: Uuid) -> Result<bool> {
@@ -802,7 +861,8 @@ impl Storage {
             v
         };
         let mut out = Vec::new();
-        for (id_s, name, desc, host_s, is_priv, pw_hash, epoch, rk_ct, rk_n, rk_enc, created_s) in rows
+        for (id_s, name, desc, host_s, is_priv, pw_hash, epoch, rk_ct, rk_n, rk_enc, created_s) in
+            rows
         {
             let room_key = rk_ct.and_then(|ct| {
                 let dec = self.decrypt_text(&ct, rk_n, rk_enc != 0);
@@ -837,7 +897,12 @@ impl Storage {
         conn.execute(
             "INSERT OR REPLACE INTO room_members (room_id, peer_id, role, joined_at)
              VALUES (?1, ?2, ?3, ?4)",
-            params![room_id.to_string(), peer_id.to_string(), role, Utc::now().to_rfc3339()],
+            params![
+                room_id.to_string(),
+                peer_id.to_string(),
+                role,
+                Utc::now().to_rfc3339()
+            ],
         )?;
         Ok(())
     }
@@ -867,8 +932,8 @@ impl Storage {
         conn.execute(
             "INSERT OR REPLACE INTO file_transfers
                 (transfer_id, peer_id, direction, file_name, file_path, file_size,
-                 bytes_transferred, sha256, state, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 bytes_transferred, sha256, state, password_hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 t.transfer_id.to_string(),
                 t.peer_id.to_string(),
@@ -879,6 +944,7 @@ impl Storage {
                 t.bytes_transferred as i64,
                 t.sha256,
                 t.state,
+                t.password_hash,
                 t.updated_at.to_rfc3339(),
             ],
         )?;
@@ -889,7 +955,7 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT transfer_id, peer_id, direction, file_name, file_path, file_size,
-                    bytes_transferred, sha256, state, updated_at
+                    bytes_transferred, sha256, state, password_hash, updated_at
              FROM file_transfers ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
@@ -903,12 +969,13 @@ impl Storage {
                 r.get::<_, i64>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
-                r.get::<_, String>(9)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(10)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (tid, pid, dir, name, path, size, done, sha, state, ts) = row?;
+            let (tid, pid, dir, name, path, size, done, sha, state, pw_hash, ts) = row?;
             out.push(StoredTransfer {
                 transfer_id: Uuid::parse_str(&tid)?,
                 peer_id: Uuid::parse_str(&pid)?,
@@ -919,6 +986,7 @@ impl Storage {
                 bytes_transferred: done.max(0) as u64,
                 sha256: sha,
                 state,
+                password_hash: pw_hash,
                 updated_at: DateTime::parse_from_rfc3339(&ts)
                     .map(|d| d.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
@@ -1059,7 +1127,18 @@ fn parse_peer_row(
         String,
     ),
 ) -> Result<StoredPeer> {
-    let (id_s, username, device_name, status, description, ed_v, x_v, trust_s, last_addr, last_seen_s) = row;
+    let (
+        id_s,
+        username,
+        device_name,
+        status,
+        description,
+        ed_v,
+        x_v,
+        trust_s,
+        last_addr,
+        last_seen_s,
+    ) = row;
     if ed_v.len() != 32 || x_v.len() != 32 {
         bail!("corrupted peer public key length in database");
     }
@@ -1085,7 +1164,10 @@ fn parse_peer_row(
     })
 }
 
-fn load_or_create_storage_key(conn: &Connection, passphrase: Option<&str>) -> Result<Zeroizing<[u8; 32]>> {
+fn load_or_create_storage_key(
+    conn: &Connection,
+    passphrase: Option<&str>,
+) -> Result<Zeroizing<[u8; 32]>> {
     let existing: Option<String> = conn
         .query_row(
             "SELECT value FROM settings WHERE key = 'storage_key_envelope'",
@@ -1114,8 +1196,13 @@ fn load_or_create_storage_key(conn: &Connection, passphrase: Option<&str>) -> Re
             }
             let mut nonce = [0u8; 12];
             nonce.copy_from_slice(&nonce_bytes);
-            let raw = aead_decrypt(&wrap_key, &env.wrapped_key_b64, &nonce, b"offcord-v1-keywrap")
-                .context("wrong local storage passphrase")?;
+            let raw = aead_decrypt(
+                &wrap_key,
+                &env.wrapped_key_b64,
+                &nonce,
+                b"offcord-v1-keywrap",
+            )
+            .context("wrong local storage passphrase")?;
             if raw.len() != 32 {
                 bail!("corrupted unwrapped storage key");
             }
@@ -1123,7 +1210,9 @@ fn load_or_create_storage_key(conn: &Connection, passphrase: Option<&str>) -> Re
             key.copy_from_slice(&raw);
             return Ok(key);
         } else {
-            let raw = B64.decode(&env.wrapped_key_b64).context("invalid device key")?;
+            let raw = B64
+                .decode(&env.wrapped_key_b64)
+                .context("invalid device key")?;
             if raw.len() != 32 {
                 bail!("corrupted device storage key");
             }
@@ -1325,6 +1414,15 @@ fn run_migrations(conn: &Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if current < 2 {
+        // Password-protected file drops: store the Argon2id hash of the view password.
+        conn.execute_batch("ALTER TABLE file_transfers ADD COLUMN password_hash TEXT;")?;
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+            params![Utc::now().to_rfc3339()],
+        )?;
+    }
+
     Ok(())
 }
 
@@ -1402,7 +1500,8 @@ mod tests {
         assert_eq!(hits.len(), 1);
 
         st.edit_message(msg.msg_id, "Updated text").unwrap();
-        st.toggle_reaction(msg.msg_id, "🔥", recip, "Bob", false).unwrap();
+        st.toggle_reaction(msg.msg_id, "🔥", recip, "Bob", false)
+            .unwrap();
         let after = st.get_conversation_messages(conv, 10).unwrap();
         assert_eq!(after[0].content, "Updated text");
         assert!(after[0].edited);

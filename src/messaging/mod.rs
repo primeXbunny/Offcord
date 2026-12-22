@@ -25,7 +25,12 @@ pub fn seal_direct_message(
         &local.x25519_public_bytes(),
         &peer.x25519_public,
     )?;
-    let aad = dm_aad(msg_id, local.installation_id, peer.installation_id, anonymous);
+    let aad = dm_aad(
+        msg_id,
+        local.installation_id,
+        peer.installation_id,
+        anonymous,
+    );
     let (ciphertext_b64, nonce) = aead_encrypt(&key, plaintext.as_bytes(), &aad)?;
     let signature = sign_direct_message(
         &local.signing_key,
@@ -76,7 +81,12 @@ pub fn open_direct_message(
         &local.x25519_public_bytes(),
         &sender.x25519_public,
     )?;
-    let aad = dm_aad(msg_id, sender.installation_id, local.installation_id, anonymous);
+    let aad = dm_aad(
+        msg_id,
+        sender.installation_id,
+        local.installation_id,
+        anonymous,
+    );
     let plaintext = aead_decrypt(&key, ciphertext_b64, nonce, &aad)?;
     let content = String::from_utf8(plaintext).map_err(|_| anyhow::anyhow!("invalid UTF-8"))?;
     let sender_name = if anonymous {
@@ -146,7 +156,15 @@ pub fn open_direct_edit(
     signature: &[u8],
 ) -> Result<String> {
     let vk = sender.verifying_key()?;
-    verify_message_edit(&vk, msg_id, None, timestamp, nonce, ciphertext_b64, signature)?;
+    verify_message_edit(
+        &vk,
+        msg_id,
+        None,
+        timestamp,
+        nonce,
+        ciphertext_b64,
+        signature,
+    )?;
     let key = derive_pairwise_key(
         &local.x25519_secret(),
         &local.x25519_public_bytes(),

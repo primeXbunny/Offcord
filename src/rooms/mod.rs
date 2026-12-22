@@ -195,7 +195,11 @@ impl RoomManager {
             }
         }
 
-        if !room.members.iter().any(|m| m.peer_id == joiner.installation_id) {
+        if !room
+            .members
+            .iter()
+            .any(|m| m.peer_id == joiner.installation_id)
+        {
             room.members.push(RoomMemberInfo {
                 peer_id: joiner.installation_id,
                 username: joiner.username.clone(),
@@ -204,7 +208,8 @@ impl RoomManager {
             });
         }
 
-        let (enc_key_b64, key_nonce) = encrypt_room_key_for_peer(host, joiner, room_id, &room.room_key)?;
+        let (enc_key_b64, key_nonce) =
+            encrypt_room_key_for_peer(host, joiner, room_id, &room.room_key)?;
 
         Ok(Packet::RoomJoinResponse {
             room_id,
@@ -220,7 +225,11 @@ impl RoomManager {
     }
 
     /// Host removes a member and rotates the room symmetric key so removed peers cannot read new messages.
-    pub fn remove_member_and_rotate(&mut self, room_id: Uuid, peer_id: Uuid) -> Result<(u32, [u8; 32], Vec<RoomMemberInfo>)> {
+    pub fn remove_member_and_rotate(
+        &mut self,
+        room_id: Uuid,
+        peer_id: Uuid,
+    ) -> Result<(u32, [u8; 32], Vec<RoomMemberInfo>)> {
         let room = self.rooms.get_mut(&room_id).context("room not found")?;
         room.members.retain(|m| m.peer_id != peer_id);
         room.key_epoch = room.key_epoch.saturating_add(1);
@@ -384,7 +393,12 @@ pub fn seal_global_message(
         &local.x25519_public_bytes(),
         &recipient.x25519_public,
     )?;
-    let aad = global_aad(msg_id, local.installation_id, recipient.installation_id, anonymous);
+    let aad = global_aad(
+        msg_id,
+        local.installation_id,
+        recipient.installation_id,
+        anonymous,
+    );
     let (ciphertext_b64, nonce) = aead_encrypt(&pairwise, plaintext.as_bytes(), &aad)?;
     let signature = sign_room_message(
         &local.signing_key,
@@ -450,17 +464,17 @@ pub fn open_global_message(
         &local.x25519_public_bytes(),
         &sender.x25519_public,
     )?;
-    let aad = global_aad(msg_id, sender.installation_id, local.installation_id, anonymous);
+    let aad = global_aad(
+        msg_id,
+        sender.installation_id,
+        local.installation_id,
+        anonymous,
+    );
     let pt = aead_decrypt(&pairwise, ciphertext_b64, nonce, &aad)?;
     String::from_utf8(pt).context("invalid UTF-8 in global message")
 }
 
-fn global_aad(
-    msg_id: Uuid,
-    sender_id: Uuid,
-    recipient_id: Uuid,
-    anonymous: bool,
-) -> Vec<u8> {
+fn global_aad(msg_id: Uuid, sender_id: Uuid, recipient_id: Uuid, anonymous: bool) -> Vec<u8> {
     let mut aad = Vec::with_capacity(65);
     aad.extend_from_slice(GLOBAL_ROOM_ID.as_bytes());
     aad.extend_from_slice(msg_id.as_bytes());
@@ -687,14 +701,26 @@ mod tests {
         let mut mgr = RoomManager::new();
 
         let room = mgr
-            .create_hosted_room(&host, "linux".into(), "Linux chat".into(), true, Some("pw123"))
+            .create_hosted_room(
+                &host,
+                "linux".into(),
+                "Linux chat".into(),
+                true,
+                Some("pw123"),
+            )
             .unwrap();
 
         // Wrong password rejected.
         let bad = mgr
             .accept_join_request(&host, &bob.to_public(), room.room_id, Some("nope"))
             .unwrap();
-        assert!(matches!(bad, Packet::RoomJoinResponse { accepted: false, .. }));
+        assert!(matches!(
+            bad,
+            Packet::RoomJoinResponse {
+                accepted: false,
+                ..
+            }
+        ));
 
         // Correct password accepted with encrypted room key.
         let good = mgr
@@ -709,7 +735,8 @@ mod tests {
         else {
             panic!("expected accepted join");
         };
-        let bob_room_key = decrypt_room_key_from_peer(&bob, &host.to_public(), room.room_id, &ct, &n).unwrap();
+        let bob_room_key =
+            decrypt_room_key_from_peer(&bob, &host.to_public(), room.room_id, &ct, &n).unwrap();
         assert_eq!(bob_room_key, room.room_key);
 
         // Lookup hosted room by secret code.
