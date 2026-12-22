@@ -103,6 +103,7 @@ pub async fn run_tui(
         storage.load_or_create_identity(&config.profile.username, &config.profile.device_name)?;
 
     let mut state = AppState::new(config.clone(), identity.clone(), storage.clone());
+    state.config_save_path = config_save_path.map(|p| p.to_path_buf());
     if start_phoenix {
         state.phoenix.enter(phoenix_theme);
         state.notifications.set_silent(true);
@@ -465,6 +466,7 @@ fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutc
             detail,
             rebuilt_path,
         } => {
+            state.update_available = None;
             let msg = format!(
                 "Updated Offcord ({from_label} → {to_label}) via {method}. Restarting automatically..."
             );
@@ -492,28 +494,35 @@ fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutc
             latest_version,
             hint,
         } => {
+            // Persistent clickable badge in the status bar (bottom-right).
+            state.update_available = Some(latest_version.clone());
             let msg = format!("Update available: v{current_version} → v{latest_version}. {hint}");
             state.push_notice("INFO", msg.clone());
-            state.status_hint = format!("Update available: v{latest_version}");
+            state.status_hint =
+                format!("Update available: v{latest_version} (click ↑ badge or /update)");
             state.notifications.push("UPDATE", msg, false);
-            show_popup(
-                state,
-                UpdatePopup {
-                    status: UpdatePopupStatus::Available,
-                    title: "UPDATE AVAILABLE".to_string(),
-                    current_version: format!("v{current_version}"),
-                    target_version: Some(format!("v{latest_version}")),
-                    message: "A newer release is on PyPI, but auto-upgrade needs your action."
-                        .to_string(),
-                    detail: Some(hint),
-                    started_at: Instant::now(),
-                    restart_at: None,
-                    restart_total: AUTO_RESTART_DELAY,
-                    rebuilt_path: None,
-                },
-            );
+            // Background checks stay unobtrusive; a manual check still opens the popup.
+            if manual {
+                show_popup(
+                    state,
+                    UpdatePopup {
+                        status: UpdatePopupStatus::Available,
+                        title: "UPDATE AVAILABLE".to_string(),
+                        current_version: format!("v{current_version}"),
+                        target_version: Some(format!("v{latest_version}")),
+                        message: "A newer release is on PyPI, but auto-upgrade needs your action."
+                            .to_string(),
+                        detail: Some(hint),
+                        started_at: Instant::now(),
+                        restart_at: None,
+                        restart_total: AUTO_RESTART_DELAY,
+                        rebuilt_path: None,
+                    },
+                );
+            }
         }
         UpdateOutcome::UpToDate { detail } => {
+            state.update_available = None;
             if manual {
                 state.push_notice("OK", format!("Offcord is up to date ({detail})."));
                 state.status_hint = format!("Up to date ({detail})");
@@ -1173,6 +1182,12 @@ async fn handle_mouse_event(
                     state.drops_selected = 0;
                     state.overlay = OverlayView::Drops;
                 }
+                ClickTarget::UpdateBadge => {
+                    // Same path as /update: check, download, install, then auto-restart.
+                    state.update_anim_tick = 0;
+                    state.request_manual_update = true;
+                    state.status_hint = "Updating Offcord...".to_string();
+                }
                 ClickTarget::ConnectDiscovered(pid) => {
                     if let Some(disc) = state.discovered.get(&pid).cloned() {
                         state.last_auto_dial.insert(pid, Instant::now());
@@ -1421,6 +1436,23 @@ async fn handle_network_event(
         }
         NetworkEvent::PeerConnected(info) => {
             let pid = info.identity.installation_id;
+            // Usernames are unique: refuse a peer that claims a name already in use.
+            if let Some(owner) = state.username_in_use(&info.identity.username, Some(pid)) {
+                let _ = net_cmd
+                    .send(NetworkCommand::Disconnect {
+                        peer_id: pid,
+                        reason: "username already in use".into(),
+                    })
+                    .await;
+                state.push_notice(
+                    "SEC",
+                    format!(
+                        "Rejected @{}: that username is already used by {owner}.",
+                        info.identity.username
+                    ),
+                );
+                return Ok(());
+            }
             state.discovered.remove(&pid);
             state.discovered_at.remove(&pid);
             state.last_auto_dial.remove(&pid);
@@ -2870,6 +2902,130 @@ mod tests {
             .iter()
             .all(|r| r.room_id != rid));
         assert_eq!(state.selected, SelectedConversation::SystemLog);
+    }
+
+    #[test]
+    fn available_update_shows_badge_and_background_check_stays_quiet() {
+        let mut state = test_state();
+        handle_update_outcome(
+            &mut state,
+            false,
+            UpdateOutcome::Available {
+                current_version: "0.1.12".into(),
+                latest_version: "0.1.15".into(),
+                hint: "pipx upgrade offcord".into(),
+            },
+        );
+        assert_eq!(state.update_available.as_deref(), Some("0.1.15"));
+        // A background check must not steal focus with a modal.
+        assert_eq!(state.overlay, OverlayView::None);
+
+        // The badge sits in the bottom-right corner of the screen.
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let badge = crate::ui::normal::update_badge_rect(area, &state).unwrap();
+        assert_eq!(badge.y, 23);
+        assert_eq!(badge.x + badge.width, 80);
+
+        // A manual check still opens the popup.
+        handle_update_outcome(
+            &mut state,
+            true,
+            UpdateOutcome::Available {
+                current_version: "0.1.12".into(),
+                latest_version: "0.1.15".into(),
+                hint: "pipx upgrade offcord".into(),
+            },
+        );
+        assert_eq!(state.overlay, OverlayView::Update);
+
+        // A successful check for the latest version clears the badge.
+        handle_update_outcome(
+            &mut state,
+            false,
+            UpdateOutcome::UpToDate {
+                detail: "latest".into(),
+            },
+        );
+        assert!(state.update_available.is_none());
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_taken_names_and_persists_new_one() {
+        let mut state = test_state();
+        let (net_cmd, _rx) = mpsc::channel(8);
+        state.storage.save_identity(&state.identity).unwrap();
+        add_online_peer(&mut state, "lix");
+
+        // Another known user already owns this name.
+        handle_submit(&mut state, "/rename lix".into(), &net_cmd)
+            .await
+            .unwrap();
+        assert_eq!(state.identity.username, "Alice");
+        assert!(state
+            .system_notices
+            .iter()
+            .any(|n| n.text.contains("already used")));
+
+        // Empty name is rejected with usage.
+        handle_submit(&mut state, "/rename".into(), &net_cmd)
+            .await
+            .unwrap();
+        assert!(state
+            .system_notices
+            .iter()
+            .any(|n| n.text.contains("Usage: /rename")));
+
+        // A free name renames locally, in config, and in storage.
+        handle_submit(&mut state, "/rename Neo".into(), &net_cmd)
+            .await
+            .unwrap();
+        assert_eq!(state.identity.username, "Neo");
+        assert_eq!(state.config.profile.username, "Neo");
+        assert_eq!(
+            state.storage.load_identity().unwrap().unwrap().username,
+            "Neo"
+        );
+
+        // Case-only change is allowed, exact same name is a no-op.
+        handle_submit(&mut state, "/rename neo".into(), &net_cmd)
+            .await
+            .unwrap();
+        assert_eq!(state.identity.username, "neo");
+    }
+
+    #[tokio::test]
+    async fn duplicate_username_connection_is_rejected() {
+        let mut state = test_state();
+        let (net_cmd, mut rx) = mpsc::channel(8);
+        add_online_peer(&mut state, "lix");
+
+        let intruder = LocalIdentity::generate("lix".into(), "other-host".into());
+        let pid = intruder.installation_id;
+        let info = crate::network::PeerSessionInfo {
+            identity: intruder.to_public(),
+            addr: "127.0.0.1:9999".parse().unwrap(),
+            trust: PeerTrust::Approved,
+            rtt_ms: None,
+            encrypted_tls: true,
+            connected_at: Utc::now(),
+            last_seen: Instant::now(),
+        };
+        handle_network_event(&mut state, NetworkEvent::PeerConnected(info), &net_cmd)
+            .await
+            .unwrap();
+
+        assert!(!state.peers.contains_key(&pid));
+        assert!(state
+            .system_notices
+            .iter()
+            .any(|n| n.text.contains("already used")));
+        let mut disconnected = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, NetworkCommand::Disconnect { peer_id, .. } if peer_id == pid) {
+                disconnected = true;
+            }
+        }
+        assert!(disconnected, "duplicate-username peer must be disconnected");
     }
 
     #[tokio::test]

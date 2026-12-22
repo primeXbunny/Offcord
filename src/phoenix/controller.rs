@@ -11,6 +11,8 @@ pub struct PhoenixController {
     pub shortcuts: ShortcutMatcher,
     pub metrics: SystemMetricsCollector,
     pub needs_terminal_clear: bool,
+    /// Decoy commands executed automatically on entering Phoenix Mode.
+    auto_queue: Vec<String>,
 }
 
 impl PhoenixController {
@@ -33,6 +35,7 @@ impl PhoenixController {
             shortcuts,
             metrics: SystemMetricsCollector::new(),
             needs_terminal_clear: false,
+            auto_queue: Vec::new(),
         }
     }
 
@@ -66,6 +69,13 @@ impl PhoenixController {
             }
             self.metrics.refresh();
             self.bootstrap_terminal();
+            // No typing needed: the decoy immediately runs an apt update + upgrade.
+            self.auto_queue.clear();
+            if !self.state.terminal.running {
+                self.auto_queue.push("sudo apt update".to_string());
+                self.auto_queue.push("sudo apt upgrade -y".to_string());
+                self.run_next_auto();
+            }
         }
     }
 
@@ -77,6 +87,7 @@ impl PhoenixController {
             self.state.terminal.sim_command = None;
             self.state.terminal.sim_started_ms = None;
             self.state.terminal.sim_next_idx = 0;
+            self.auto_queue.clear();
         }
     }
 
@@ -132,6 +143,7 @@ impl PhoenixController {
         match key.code {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if self.state.terminal.running {
+                    self.auto_queue.clear();
                     let t = &mut self.state.terminal;
                     t.running = false;
                     t.sim_command = None;
@@ -239,6 +251,21 @@ impl PhoenixController {
         }
     }
 
+    /// Runs the next queued decoy command, printing it after a shell prompt first.
+    fn run_next_auto(&mut self) {
+        if self.state.terminal.running {
+            return;
+        }
+        if self.auto_queue.is_empty() {
+            return;
+        }
+        let cmd = self.auto_queue.remove(0);
+        let prompt = self.prompt();
+        self.state.terminal.push_line(format!("{prompt}{cmd}"));
+        let kind = if cmd.contains("upgrade") { "upgrade" } else { "update" };
+        self.start_simulation(kind);
+    }
+
     fn start_simulation(&mut self, kind: &str) {
         let t = &mut self.state.terminal;
         t.running = true;
@@ -314,6 +341,8 @@ impl PhoenixController {
             self.state.terminal.sim_command = None;
             self.state.terminal.sim_started_ms = None;
             self.state.terminal.sim_next_idx = 0;
+            // Chain straight into the next queued command (update -> upgrade).
+            self.run_next_auto();
         }
     }
 }
@@ -322,6 +351,51 @@ impl PhoenixController {
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn entering_phoenix_auto_runs_update_then_upgrade() {
+        let cfg = PhoenixConfig::default();
+        let mut ctrl = PhoenixController::from_config(&cfg);
+        ctrl.enter(None);
+
+        // First command is printed and starts running without any typing.
+        assert!(ctrl.state.terminal.running);
+        assert_eq!(ctrl.state.terminal.sim_command.as_deref(), Some("update"));
+        assert!(ctrl
+            .state
+            .terminal
+            .lines
+            .last()
+            .unwrap()
+            .text
+            .ends_with("sudo apt update"));
+
+        // Force the update script to finish: upgrade starts automatically.
+        ctrl.state.terminal.sim_started_ms = Some(0);
+        ctrl.tick_terminal();
+        assert_eq!(ctrl.state.terminal.sim_command.as_deref(), Some("upgrade"));
+        assert!(ctrl
+            .state
+            .terminal
+            .lines
+            .iter()
+            .any(|l| l.text.ends_with("sudo apt upgrade -y")));
+
+        // Finishing the upgrade ends the auto sequence.
+        ctrl.state.terminal.sim_started_ms = Some(0);
+        ctrl.tick_terminal();
+        assert!(!ctrl.state.terminal.running);
+        assert!(ctrl.auto_queue.is_empty());
+
+        // Ctrl+C during the sequence cancels the rest of the queue.
+        ctrl.exit();
+        ctrl.enter(None);
+        assert!(ctrl.state.terminal.running);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(ctrl.handle_terminal_key(&ctrl_c));
+        assert!(!ctrl.state.terminal.running);
+        assert!(ctrl.auto_queue.is_empty());
+    }
 
     #[test]
     fn repeated_f12_toggles_cleanly() {

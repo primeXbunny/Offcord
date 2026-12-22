@@ -124,6 +124,8 @@ pub struct SystemNotice {
 
 pub struct AppState {
     pub config: AppConfig,
+    /// Where to persist config changes (e.g. `/rename`); None for ephemeral runs.
+    pub config_save_path: Option<std::path::PathBuf>,
     pub identity: LocalIdentity,
     pub storage: Storage,
     pub rooms: RoomManager,
@@ -155,8 +157,10 @@ pub struct AppState {
     pub cmd_menu_selected: usize,
     /// Temporarily hides the `/` autocomplete popup after Esc until input changes.
     pub cmd_menu_dismissed: bool,
-    /// Set by `/update` to trigger an immediate background update check.
+    /// Set by `/update` or the status-bar badge to trigger an immediate update check.
     pub request_manual_update: bool,
+    /// Latest available version, shown as a clickable badge in the status bar.
+    pub update_available: Option<String>,
     /// Active update popup content (shown when `overlay == OverlayView::Update`).
     pub update_popup: Option<UpdatePopup>,
     /// True if an update popup arrived while Phoenix Mode was active (deferred until exit).
@@ -260,6 +264,7 @@ impl AppState {
 
         let mut state = Self {
             config,
+            config_save_path: None,
             identity,
             storage,
             rooms,
@@ -282,6 +287,7 @@ impl AppState {
             cmd_menu_selected: 0,
             cmd_menu_dismissed: false,
             request_manual_update: false,
+            update_available: None,
             update_popup: None,
             pending_update_popup: false,
             update_anim_tick: 0,
@@ -400,6 +406,40 @@ impl AppState {
     pub fn reload_current_conversation(&mut self) {
         let current = self.selected.clone();
         self.select_conversation(current);
+    }
+
+    /// Returns a human-readable owner if `name` is already used by a known user.
+    /// `except` ignores one installation (yourself on rename, the peer on reconnect).
+    pub fn username_in_use(&self, name: &str, except: Option<Uuid>) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if except != Some(self.identity.installation_id)
+            && self.identity.username.eq_ignore_ascii_case(name)
+        {
+            return Some(format!("@{} (you)", self.identity.username));
+        }
+        for p in self.peers.values() {
+            if Some(p.identity.installation_id) != except
+                && p.identity.username.eq_ignore_ascii_case(name)
+            {
+                return Some(format!("@{}", p.identity.username));
+            }
+        }
+        for d in self.discovered.values() {
+            if Some(d.installation_id) != except && d.username.eq_ignore_ascii_case(name) {
+                return Some(format!("@{} (discovered)", d.username));
+            }
+        }
+        for room in self.rooms.list_rooms() {
+            for m in &room.members {
+                if Some(m.peer_id) != except && m.username.eq_ignore_ascii_case(name) {
+                    return Some(format!("@{}", m.username));
+                }
+            }
+        }
+        None
     }
 
     /// True while a create/join room popup owns the keyboard.

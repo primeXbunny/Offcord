@@ -34,6 +34,30 @@ pub enum ClickTarget {
     ConnectDiscovered(uuid::Uuid),
     CommandSuggestion(usize),
     OpenDrops,
+    UpdateBadge,
+}
+
+/// Text of the bottom-right update badge, when a newer version is known.
+fn update_badge_text(state: &AppState) -> Option<String> {
+    state
+        .update_available
+        .as_ref()
+        .map(|v| format!(" ↑ UPDATE {v} "))
+}
+
+/// Rectangle occupied by the update badge in the status bar (for drawing and clicks).
+pub fn update_badge_rect(area: Rect, state: &AppState) -> Option<Rect> {
+    let text = update_badge_text(state)?;
+    let width = (text.chars().count() as u16).min(area.width);
+    if width == 0 || area.height == 0 {
+        return None;
+    }
+    Some(Rect::new(
+        area.x + area.width.saturating_sub(width),
+        area.y + area.height.saturating_sub(1),
+        width,
+        1,
+    ))
 }
 
 fn workspace_layout(area: Rect, state: &AppState) -> (Rect, Rect, Rect, Option<Rect>, Rect) {
@@ -99,7 +123,18 @@ pub fn hit_test(area: Rect, state: &AppState, col: u16, row: u16) -> Option<Clic
     if state.overlay != OverlayView::None || state.room_prompt_active() {
         return None;
     }
-    let (_, sidebar, center, right_panel, _) = workspace_layout(area, state);
+    let (_, sidebar, center, right_panel, status) = workspace_layout(area, state);
+
+    // 0. Update badge in the bottom-right corner of the status bar.
+    if let Some(badge) = update_badge_rect(status, state) {
+        if col >= badge.x
+            && col < badge.x + badge.width
+            && row >= badge.y
+            && row < badge.y + badge.height
+        {
+            return Some(ClickTarget::UpdateBadge);
+        }
+    }
 
     // 1. Check floating `/` command autocomplete popup first (renders on top of chat pane).
     // The `@` mention popup reuses that space but is keyboard-driven only.
@@ -989,6 +1024,20 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Paragraph::new(bar).style(Style::default().bg(SIDEBAR_BG)),
         area,
     );
+
+    // Clickable update badge, pinned to the bottom-right corner.
+    if let (Some(text), Some(rect)) = (update_badge_text(state), update_badge_rect(area, state)) {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                text,
+                Style::default()
+                    .bg(AMBER)
+                    .fg(BG)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            rect,
+        );
+    }
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
@@ -1039,6 +1088,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /network          Show live LAN interfaces & traffic diagnostics"),
         Line::from("  /ping USER        Measure live peer RTT"),
         Line::from("  /me               Show your device identity & fingerprint"),
+        Line::from("  /rename NAME      Change your username (must be unique)"),
         Line::from("  /settings         Show current settings"),
         Line::from("  /update           Check PyPI/GitHub & auto-update Offcord"),
         Line::from("  /phoenix [THEME]  Enter Phoenix (monitor|file_manager|network|editor)"),

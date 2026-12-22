@@ -80,6 +80,12 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
         takes_args: true,
     },
     SlashCmd {
+        name: "/rename",
+        usage: "/rename <NAME>",
+        desc: "Change your username (must be unique)",
+        takes_args: true,
+    },
+    SlashCmd {
         name: "/file",
         usage: "/file <PATH> [PW]",
         desc: "Share a file (optional view password)",

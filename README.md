@@ -155,6 +155,7 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 | `/msg USER TEXT` | Send an encrypted direct message |
 | `/connect IP[:PORT]`, `/disconnect USER`, `/block USER` | Manage peer connections and blocklist |
 | `/users`, `/me`, `/ping USER`, `/network` | Inspect peers, identity, latency, and interfaces |
+| `/rename NAME` | Change your username (rejected if another known user already has it) |
 | `/file PATH [PW]` | Share a file (set `PW` to require a password before it can be viewed) |
 | `/accept`, `/reject`, `/pause`, `/resume`, `/cancel <ID>` | Control file transfers |
 | `/drops`, `/view <ID|NAME>`, `/open <ID|NAME>` | Browse received files; `/open` shows text in a popup (asking the password first) or opens it with your system viewer |

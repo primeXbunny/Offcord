@@ -601,6 +601,53 @@ async fn handle_slash_command(
                 ),
             );
         }
+        "/rename" => {
+            let raw = match (arg1.is_empty(), rest.is_empty()) {
+                (true, _) => rest.to_string(),
+                (false, true) => arg1.to_string(),
+                (false, false) => format!("{arg1} {rest}"),
+            };
+            let raw = raw.trim();
+            if raw.is_empty() {
+                state.push_notice("ERR", "Usage: /rename <NEW_USERNAME>");
+                return Ok(());
+            }
+            if raw.chars().count() > 32 {
+                state.push_notice("ERR", "Username must be 32 characters or fewer.");
+                return Ok(());
+            }
+            let new_name = crate::config::sanitize_username(raw);
+            if new_name == state.identity.username {
+                state.push_notice(
+                    "INFO",
+                    format!("You are already known as @{}.", state.identity.username),
+                );
+                return Ok(());
+            }
+            if let Some(owner) =
+                state.username_in_use(&new_name, Some(state.identity.installation_id))
+            {
+                state.push_notice(
+                    "ERR",
+                    format!("Cannot rename to '{new_name}': that username is already used by {owner}."),
+                );
+                return Ok(());
+            }
+            let old = std::mem::replace(&mut state.identity.username, new_name.clone());
+            state.config.profile.username = new_name.clone();
+            if let Err(e) = state.storage.update_local_profile(&state.identity) {
+                state.push_notice("ERR", format!("Rename could not be saved: {e}"));
+                return Ok(());
+            }
+            if let Some(path) = state.config_save_path.clone() {
+                if let Err(e) = state.config.save(&path) {
+                    state.push_notice("WARN", format!("Renamed, but config was not saved: {e}"));
+                }
+            }
+            state.push_notice("OK", format!("Renamed @{old} to @{new_name}."));
+            state.status_hint =
+                format!("Username is now @{new_name} (restart to advertise it to peers)");
+        }
         "/users" => {
             state.select_conversation(SelectedConversation::SystemLog);
             let lines: Vec<(&'static str, String)> = state
