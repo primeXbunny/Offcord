@@ -68,7 +68,7 @@ pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
     match state.overlay {
         OverlayView::Help => render_help_overlay(frame, area),
         OverlayView::Settings => render_settings_overlay(frame, area, state),
-        OverlayView::Update => render_update_overlay(frame, area, state),
+        OverlayView::Update => crate::ui::update_modal::render_update_modal(frame, area, state),
         OverlayView::None => {}
     }
 }
@@ -774,93 +774,6 @@ fn render_settings_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
                 .border_style(Style::default().fg(ACCENT))
                 .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
         ),
-        popup,
-    );
-}
-
-fn render_update_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    use crate::app::state::UpdatePopupStatus;
-
-    let Some(popup_data) = &state.update_popup else {
-        return;
-    };
-
-    let (accent, icon) = match popup_data.status {
-        UpdatePopupStatus::Checking => (CYAN, "⟳"),
-        UpdatePopupStatus::Updated => (GREEN, "✓"),
-        UpdatePopupStatus::Available => (AMBER, "▲"),
-        UpdatePopupStatus::UpToDate => (CYAN, "✓"),
-        UpdatePopupStatus::Error => (RED, "✗"),
-    };
-
-    let popup = centered_rect(64, 44, area);
-    frame.render_widget(Clear, popup);
-
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!("{icon}  {}", popup_data.title),
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(""),
-    ];
-
-    if let Some(target) = &popup_data.target_version {
-        lines.push(Line::from(vec![
-            Span::styled("Version:  ", Style::default().fg(MUTED)),
-            Span::styled(&popup_data.current_version, Style::default().fg(TEXT)),
-            Span::styled("  →  ", Style::default().fg(accent).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                target,
-                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    } else {
-        lines.push(Line::from(vec![
-            Span::styled("Version:  ", Style::default().fg(MUTED)),
-            Span::styled(&popup_data.current_version, Style::default().fg(TEXT)),
-        ]));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        &popup_data.message,
-        Style::default().fg(TEXT),
-    )));
-
-    if let Some(detail) = &popup_data.detail {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            detail,
-            Style::default().fg(accent),
-        )));
-    }
-
-    lines.push(Line::from(""));
-    let footer = match popup_data.status {
-        UpdatePopupStatus::Updated => "Restart Offcord (Ctrl+Q) to launch the new version • Enter/Esc to close",
-        UpdatePopupStatus::Checking => "Checking in the background... • Esc to close",
-        _ => "Press Enter or Esc to close.",
-    };
-    lines.push(Line::from(Span::styled(
-        footer,
-        Style::default().fg(MUTED),
-    )));
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(Span::styled(
-                        " UPDATE ",
-                        Style::default().fg(accent).add_modifier(Modifier::BOLD),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(accent))
-                    .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
-            )
-            .wrap(Wrap { trim: false }),
         popup,
     );
 }

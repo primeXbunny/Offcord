@@ -46,6 +46,10 @@ pub struct UpdatePopup {
     pub target_version: Option<String>,
     pub message: String,
     pub detail: Option<String>,
+    pub started_at: Instant,
+    pub restart_at: Option<Instant>,
+    pub restart_total: std::time::Duration,
+    pub rebuilt_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +101,10 @@ pub struct AppState {
     pub update_popup: Option<UpdatePopup>,
     /// True if an update popup arrived while Phoenix Mode was active (deferred until exit).
     pub pending_update_popup: bool,
+    /// Animation frame counter for the active update modal.
+    pub update_anim_tick: usize,
+    /// Set when Offcord should cleanly shut down and re-exec the newly installed binary.
+    pub should_restart: bool,
 
     pub selected: SelectedConversation,
     pub messages: Vec<StoredMessage>,
@@ -186,6 +194,8 @@ impl AppState {
             request_manual_update: false,
             update_popup: None,
             pending_update_popup: false,
+            update_anim_tick: 0,
+            should_restart: false,
             selected: SelectedConversation::Room(GLOBAL_ROOM_ID),
             messages: Vec::new(),
             system_notices: Vec::new(),

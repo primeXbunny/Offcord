@@ -167,6 +167,8 @@ pub async fn run_tui(
 
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut anim_tick = tokio::time::interval(Duration::from_millis(40));
+    anim_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_metrics_refresh = Instant::now();
 
     let (update_tx, mut update_rx) = mpsc::channel::<(bool, UpdateOutcome)>(8);
@@ -201,13 +203,18 @@ pub async fn run_tui(
         }
         if state.request_manual_update {
             state.request_manual_update = false;
+            state.update_anim_tick = 0;
             state.update_popup = Some(UpdatePopup {
                 status: UpdatePopupStatus::Checking,
                 title: "CHECKING FOR UPDATES".to_string(),
                 current_version: format!("v{APP_VERSION}"),
                 target_version: None,
-                message: "Checking PyPI / GitHub for a newer Offcord release...".to_string(),
-                detail: Some("If a new version is found, Offcord will upgrade automatically.".to_string()),
+                message: "Contacting PyPI / GitHub for the latest release.".to_string(),
+                detail: Some("Updates download & restart automatically.".to_string()),
+                started_at: Instant::now(),
+                restart_at: None,
+                restart_total: Duration::from_secs(3),
+                rebuilt_path: None,
             });
             state.overlay = OverlayView::Update;
             let tx = update_tx.clone();
@@ -216,10 +223,22 @@ pub async fn run_tui(
                 let _ = tx.send((true, outcome)).await;
             });
         }
+        // Trigger automatic restart once countdown expires (never during Phoenix Mode).
+        if !state.phoenix.is_active() {
+            if let Some(ref popup) = state.update_popup {
+                if popup.status == UpdatePopupStatus::Updated {
+                    if let Some(at) = popup.restart_at {
+                        if Instant::now() >= at {
+                            state.should_restart = true;
+                        }
+                    }
+                }
+            }
+        }
         state.diagnostics = Some(net_mgr.counters.snapshot());
         guard.terminal.draw(|f| render_app(f, &state))?;
 
-        if state.should_quit {
+        if state.should_quit || state.should_restart {
             break;
         }
 
@@ -244,6 +263,9 @@ pub async fn run_tui(
             Some((manual, outcome)) = update_rx.recv() => {
                 handle_update_outcome(&mut state, manual, outcome);
             }
+            _ = anim_tick.tick(), if state.overlay == OverlayView::Update && !state.phoenix.is_active() => {
+                state.update_anim_tick = state.update_anim_tick.wrapping_add(1);
+            }
             _ = tick.tick() => {
                 if state.phoenix.is_active() && last_metrics_refresh.elapsed() >= Duration::from_secs(1) {
                     state.phoenix.tick_metrics();
@@ -253,20 +275,86 @@ pub async fn run_tui(
         }
     }
 
+    let restart_target = if state.should_restart {
+        Some(
+            state
+                .update_popup
+                .as_ref()
+                .and_then(|p| p.rebuilt_path.clone()),
+        )
+    } else {
+        None
+    };
+
     if let Some(h) = discovery_handle {
         h.shutdown();
     }
     cancel.cancel();
+    drop(net_cmd);
+    drop(net_mgr);
     drop(guard);
+
+    if let Some(rebuilt_path) = restart_target {
+        // Brief pause so the OS finishes releasing TCP 45454 / UDP 45455 before re-exec.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        exec_restart(rebuilt_path.as_deref())?;
+    }
     Ok(())
 }
 
+/// Replaces the current process with the newly installed Offcord binary, preserving CLI args.
+fn exec_restart(rebuilt_path: Option<&Path>) -> Result<()> {
+    let exe_path = resolve_restart_binary(rebuilt_path);
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&exe_path).args(&args).exec();
+        anyhow::bail!("failed to restart {}: {err}", exe_path.display());
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::Command::new(&exe_path).args(&args).spawn()?;
+        Ok(())
+    }
+}
+
+fn resolve_restart_binary(rebuilt_path: Option<&Path>) -> std::path::PathBuf {
+    if let Some(p) = rebuilt_path {
+        if p.exists() {
+            return p.to_path_buf();
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let s = exe.to_string_lossy();
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            let candidate = std::path::PathBuf::from(stripped);
+            if candidate.exists() {
+                return candidate;
+            }
+        } else if exe.exists() {
+            return exe;
+        }
+    }
+    std::env::args_os()
+        .next()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("offcord"))
+}
+
+const AUTO_RESTART_DELAY: Duration = Duration::from_secs(3);
+
 fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutcome) {
-    let show_popup = |state: &mut AppState, popup: UpdatePopup| {
-        state.update_popup = Some(popup);
+    let show_popup = |state: &mut AppState, mut popup: UpdatePopup| {
+        state.update_anim_tick = 0;
         if state.phoenix.is_active() {
+            // Defer auto-restart countdown until user leaves Phoenix Mode.
+            popup.restart_at = None;
+            state.update_popup = Some(popup);
             state.pending_update_popup = true;
         } else {
+            state.update_popup = Some(popup);
             state.overlay = OverlayView::Update;
         }
     };
@@ -277,13 +365,13 @@ fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutc
             to_label,
             method,
             detail,
-            ..
+            rebuilt_path,
         } => {
             let msg = format!(
-                "Updated Offcord ({from_label} → {to_label}) via {method}. Restart to launch the new version."
+                "Updated Offcord ({from_label} → {to_label}) via {method}. Restarting automatically..."
             );
             state.push_notice("OK", msg.clone());
-            state.status_hint = format!("Updated to {to_label} — restart Offcord to apply");
+            state.status_hint = format!("Updated to {to_label} — restarting automatically");
             state.notifications.push("UPDATE", msg, false);
             show_popup(
                 state,
@@ -294,6 +382,10 @@ fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutc
                     target_version: Some(to_label),
                     message: detail,
                     detail: Some(format!("Method: {method}")),
+                    started_at: Instant::now(),
+                    restart_at: Some(Instant::now() + AUTO_RESTART_DELAY),
+                    restart_total: AUTO_RESTART_DELAY,
+                    rebuilt_path,
                 },
             );
         }
@@ -315,8 +407,12 @@ fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutc
                     title: "UPDATE AVAILABLE".to_string(),
                     current_version: format!("v{current_version}"),
                     target_version: Some(format!("v{latest_version}")),
-                    message: "A newer version of Offcord is available on PyPI, but automatic upgrade could not complete.".to_string(),
+                    message: "A newer release is on PyPI, but auto-upgrade needs your action.".to_string(),
                     detail: Some(hint),
+                    started_at: Instant::now(),
+                    restart_at: None,
+                    restart_total: AUTO_RESTART_DELAY,
+                    rebuilt_path: None,
                 },
             );
         }
@@ -328,11 +424,15 @@ fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutc
                     state,
                     UpdatePopup {
                         status: UpdatePopupStatus::UpToDate,
-                        title: "UP TO DATE".to_string(),
+                        title: "YOU'RE UP TO DATE".to_string(),
                         current_version: detail,
                         target_version: None,
                         message: "You are already running the latest version of Offcord.".to_string(),
                         detail: None,
+                        started_at: Instant::now(),
+                        restart_at: None,
+                        restart_total: AUTO_RESTART_DELAY,
+                        rebuilt_path: None,
                     },
                 );
             }
@@ -350,6 +450,10 @@ fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutc
                         target_version: None,
                         message: reason,
                         detail: None,
+                        started_at: Instant::now(),
+                        restart_at: None,
+                        restart_total: AUTO_RESTART_DELAY,
+                        rebuilt_path: None,
                     },
                 );
             }
@@ -367,6 +471,10 @@ fn handle_update_outcome(state: &mut AppState, manual: bool, outcome: UpdateOutc
                         target_version: None,
                         message: error,
                         detail: Some("Try manually: pipx upgrade offcord".to_string()),
+                        started_at: Instant::now(),
+                        restart_at: None,
+                        restart_total: AUTO_RESTART_DELAY,
+                        rebuilt_path: None,
                     },
                 );
             }
@@ -391,7 +499,11 @@ async fn handle_key_event(
             // Surface any update popup that arrived silently while Phoenix Mode was active.
             if state.pending_update_popup {
                 state.pending_update_popup = false;
-                if state.update_popup.is_some() {
+                if let Some(ref mut popup) = state.update_popup {
+                    if popup.status == UpdatePopupStatus::Updated {
+                        popup.restart_at = Some(Instant::now() + AUTO_RESTART_DELAY);
+                    }
+                    state.update_anim_tick = 0;
                     state.overlay = OverlayView::Update;
                 }
             }
@@ -411,11 +523,43 @@ async fn handle_key_event(
         return Ok(());
     }
 
-    // 3. Normal mode global shortcuts.
+    // 3. Normal mode global shortcuts. (Ctrl+C / Ctrl+Q ONLY quit — never restart.)
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('c') | KeyCode::Char('q') => {
+                state.should_restart = false;
                 state.should_quit = true;
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    // 3b. While Update modal is open, R/Enter restarts on Updated; Esc cancels countdown & closes.
+    if state.overlay == OverlayView::Update {
+        let is_updated = state
+            .update_popup
+            .as_ref()
+            .map(|p| p.status == UpdatePopupStatus::Updated)
+            .unwrap_or(false);
+        match key.code {
+            KeyCode::Char('r') | KeyCode::Char('R') if is_updated => {
+                state.should_restart = true;
+                return Ok(());
+            }
+            KeyCode::Enter => {
+                if is_updated {
+                    state.should_restart = true;
+                } else {
+                    state.overlay = OverlayView::None;
+                }
+                return Ok(());
+            }
+            KeyCode::Esc => {
+                if let Some(ref mut p) = state.update_popup {
+                    p.restart_at = None;
+                }
+                state.overlay = OverlayView::None;
                 return Ok(());
             }
             _ => {}
@@ -478,10 +622,6 @@ async fn handle_key_event(
             }
         }
         KeyCode::Enter => {
-            if state.overlay == OverlayView::Update {
-                state.overlay = OverlayView::None;
-                return Ok(());
-            }
             if state.last_typing_sent.is_some() {
                 send_typing_signal(state, false, net_cmd).await;
             }

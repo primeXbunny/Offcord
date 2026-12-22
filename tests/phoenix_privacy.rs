@@ -123,6 +123,10 @@ fn update_popup_renders_in_normal_mode_and_stays_hidden_in_phoenix() {
         target_version: Some("v0.1.2".into()),
         message: "Upgraded Offcord v0.1.1 → v0.1.2 via pipx.".into(),
         detail: Some("Method: pipx upgrade offcord".into()),
+        started_at: std::time::Instant::now(),
+        restart_at: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
+        restart_total: std::time::Duration::from_secs(3),
+        rebuilt_path: None,
     });
     state.overlay = OverlayView::Update;
 
