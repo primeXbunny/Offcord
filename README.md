@@ -137,11 +137,13 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 | :--- | :--- |
 | `F12` / `Ctrl+P` | Toggle Phoenix Mode (package-install decoy screen) |
 | `Alt+A` | Toggle Anonymous Mode (your name is hidden from peers) |
+| `@name` | Mention a user — autocompletes from peers/room members; `↑/↓` to pick, `Tab`/`Enter` to insert |
 | `Tab` / `Shift+Tab` | Switch between `#global`, status, rooms, and DMs |
 | `PgUp` / `PgDn`, `F1`, `F2`, `F3` | Scroll history, help, members/transfers panel, view received files |
 | `/create ROOM [CODE]` | Create a private room (small popup prompts for name & masked code if omitted) |
 | `/room CODE` | Join a private room by secret code |
 | `/join ROOM [CODE]`, `/invite USER`, `/kick USER`, `/leave` | Manage custom rooms |
+| `/deletechannel [ROOM]` | Delete a channel you host (asks for confirmation) |
 | `/msg USER TEXT` | Send an encrypted direct message |
 | `/connect IP[:PORT]`, `/disconnect USER`, `/block USER` | Manage peer connections and blocklist |
 | `/users`, `/me`, `/ping USER`, `/network` | Inspect peers, identity, latency, and interfaces |

@@ -105,7 +105,12 @@ pub fn hit_test(area: Rect, state: &AppState, col: u16, row: u16) -> Option<Clic
     let (_, sidebar, center, right_panel, _) = workspace_layout(area, state);
 
     // 1. Check floating `/` command autocomplete popup first (renders on top of chat pane).
-    if !state.cmd_menu_dismissed && state.pending_room_create.is_none() && !state.pending_room_name {
+    // The `@` mention popup reuses that space but is keyboard-driven only.
+    if !state.cmd_menu_dismissed
+        && state.pending_room_create.is_none()
+        && !state.pending_room_name
+        && state.mention_candidates().is_empty()
+    {
         let matches = cmd_menu::matching_commands(&state.input);
         let (_, composer_rect) = center_chunks(center, state);
         if let Some((popup_rect, start, end)) =
@@ -256,16 +261,27 @@ pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
     }
     render_status_bar(frame, status_rect, state);
 
-    // Floating `/` command autocomplete popup (only when no modal overlay is active).
+    // Floating `/` command or `@` mention autocomplete popup (no modal overlay active).
     if state.overlay == OverlayView::None
         && !state.cmd_menu_dismissed
         && state.pending_room_create.is_none()
         && !state.pending_room_name
     {
-        let matches = cmd_menu::matching_commands(&state.input);
-        if !matches.is_empty() {
+        let mentions = state.mention_candidates();
+        if !mentions.is_empty() {
             let (_, composer_rect) = center_chunks(center_rect, state);
-            cmd_menu::render_cmd_menu(frame, composer_rect, &matches, state.cmd_menu_selected);
+            cmd_menu::render_mention_menu(
+                frame,
+                composer_rect,
+                &mentions,
+                state.cmd_menu_selected,
+            );
+        } else {
+            let matches = cmd_menu::matching_commands(&state.input);
+            if !matches.is_empty() {
+                let (_, composer_rect) = center_chunks(center_rect, state);
+                cmd_menu::render_cmd_menu(frame, composer_rect, &matches, state.cmd_menu_selected);
+            }
         }
     }
 
@@ -276,6 +292,7 @@ pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
         OverlayView::ConnectRequest => render_connect_request_overlay(frame, area, state),
         OverlayView::Drops => render_drops_overlay(frame, area, state),
         OverlayView::FileText => render_file_text_overlay(frame, area, state),
+        OverlayView::ConfirmDelete => render_delete_confirm(frame, area, state),
         OverlayView::None => {
             if state.pending_room_name || state.pending_room_create.is_some() {
                 render_room_create_popup(frame, area, state);
@@ -663,7 +680,7 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     // Composer input box (always normal — room creation uses its own small popup).
     let placeholder = match &state.selected {
         SelectedConversation::SystemLog => "Type / for commands, /connect USER, or click sidebar...",
-        _ => "Type a message or / for commands (Enter to send)...",
+        _ => "Type a message, @ to mention, or / for commands (Enter to send)...",
     };
     let composer_line = if state.input.is_empty() {
         Line::from(vec![
@@ -694,6 +711,30 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         let max_x = chunks[composer_idx].x + chunks[composer_idx].width.saturating_sub(2);
         frame.set_cursor_position((inner_x.saturating_add(cursor_chars).min(max_x), inner_y));
     }
+}
+
+/// Splits message text into styled spans, highlighting `@mentions`.
+/// Mentions of the local user get an amber badge so they stand out.
+fn mention_spans(content: &str, base: Style, me: &str) -> Vec<Span<'static>> {
+    crate::app::mentions::segments(content)
+        .into_iter()
+        .map(|(text, is_mention)| {
+            if is_mention {
+                let mine = text[1..].eq_ignore_ascii_case(me);
+                let style = if mine {
+                    Style::default()
+                        .fg(BG)
+                        .bg(AMBER)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
+                };
+                Span::styled(text.to_string(), style)
+            } else {
+                Span::styled(text.to_string(), base)
+            }
+        })
+        .collect()
 }
 
 fn render_message_lines<'a>(out: &mut Vec<Line<'a>>, state: &'a AppState) {
@@ -738,10 +779,16 @@ fn render_message_lines<'a>(out: &mut Vec<Line<'a>>, state: &'a AppState) {
                 format!("{}: ", msg.sender_name),
                 Style::default().fg(name_color).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(msg.content.clone(), content_style),
+        ];
+        spans.extend(mention_spans(
+            &msg.content,
+            content_style,
+            &state.identity.username,
+        ));
+        spans.extend([
             Span::styled(edited_tag, Style::default().fg(MUTED)),
             Span::styled(tick, Style::default().fg(tick_color)),
-        ];
+        ]);
         if !msg.reactions.is_empty() {
             let rx: Vec<String> = msg.reactions.iter().map(|r| r.emoji.clone()).collect();
             spans.push(Span::styled(
@@ -917,6 +964,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from(""),
         Line::from("  F12 / Ctrl+P      Toggle Phoenix Mode (System Monitor disguise)"),
         Line::from("  Alt+A             Toggle Anonymous Mode (hide your name from peers)"),
+        Line::from("  @name             Mention a user (type @, ↑↓ to pick, Tab/Enter to insert)"),
         Line::from("  Tab / Shift+Tab   Switch conversation / channel"),
         Line::from("  PgUp / PgDn       Scroll message history"),
         Line::from("  F1                Toggle this help overlay"),
@@ -935,6 +983,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /invite USER      Invite a peer to the active room"),
         Line::from("  /kick USER        Remove member & rotate room key (host only)"),
         Line::from("  /leave            Leave the current room"),
+        Line::from("  /deletechannel [ROOM]  Delete a channel you host (asks to confirm)"),
         Line::from("  /file PATH        Offer a file to the current DM peer"),
         Line::from("  /accept ID        Accept incoming file transfer"),
         Line::from("  /reject ID        Reject incoming file transfer"),
@@ -1102,6 +1151,61 @@ fn render_connect_request_overlay(frame: &mut Frame<'_>, area: Rect, state: &App
             .alignment(ratatui::layout::Alignment::Center)
             .wrap(Wrap { trim: true }),
         inner,
+    );
+}
+
+/// Confirmation dialog shown before a host deletes a channel.
+fn render_delete_confirm(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let Some(rid) = state.pending_delete_room else {
+        return;
+    };
+    let name = state
+        .rooms
+        .get_room(rid)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| "channel".to_string());
+    let popup = popup_rect(58, 9, area);
+    frame.render_widget(Clear, popup);
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("Delete channel #{name}?"),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Its members will be disconnected. This cannot be undone.",
+            Style::default().fg(MUTED),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                " [ Y / Enter ] Delete ",
+                Style::default().bg(RED).fg(BG).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                " [ N / Esc ] Cancel ",
+                Style::default().bg(BORDER).fg(TEXT),
+            ),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(ratatui::layout::Alignment::Center)
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .title(Span::styled(
+                        " DELETE CHANNEL ",
+                        Style::default().fg(RED).add_modifier(Modifier::BOLD),
+                    ))
+                    .title_alignment(ratatui::layout::Alignment::Center)
+                    .borders(Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(Style::default().fg(RED))
+                    .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
+            ),
+        popup,
     );
 }
 

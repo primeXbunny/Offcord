@@ -15,7 +15,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::app::commands::{
-    create_room_with_code, handle_submit, open_drop_externally, parse_connect_addr, view_drop_in_tui,
+    create_room_with_code, delete_channel, handle_submit, open_drop_externally, parse_connect_addr,
+    view_drop_in_tui,
 };
 use crate::app::state::{
     AppState, DropEntry, IncomingConnectRequest, OverlayView, PeerEntry, SelectedConversation,
@@ -730,6 +731,25 @@ async fn handle_key_event(
         }
     }
 
+    // 3c2. Confirm channel deletion (Y/Enter deletes, N/Esc cancels).
+    if state.overlay == OverlayView::ConfirmDelete {
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                if let Some(rid) = state.pending_delete_room.take() {
+                    delete_channel(state, rid, net_cmd).await?;
+                }
+                state.overlay = OverlayView::None;
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                state.pending_delete_room = None;
+                state.overlay = OverlayView::None;
+                state.status_hint = "Channel deletion cancelled".to_string();
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
     // 3d. Completed Drops browser (F3 or /drops): select, preview text, or open externally.
     if state.overlay == OverlayView::Drops {
         let drops = state.completed_drops();
@@ -837,7 +857,8 @@ async fn handle_key_event(
             if state.overlay != OverlayView::None {
                 state.overlay = OverlayView::None;
             } else if !state.cmd_menu_dismissed
-                && !cmd_menu::matching_commands(&state.input).is_empty()
+                && (!cmd_menu::matching_commands(&state.input).is_empty()
+                    || !state.mention_candidates().is_empty())
             {
                 state.cmd_menu_dismissed = true;
             } else if state.pending_room_name {
@@ -852,6 +873,13 @@ async fn handle_key_event(
             }
         }
         KeyCode::Tab => {
+            let mentions = state.mention_candidates();
+            if !mentions.is_empty() {
+                let name = mentions[state.cmd_menu_selected.min(mentions.len() - 1)].clone();
+                crate::app::mentions::complete(&mut state.input, &mut state.cursor_pos, &name);
+                state.cmd_menu_selected = 0;
+                return Ok(());
+            }
             if state.overlay == OverlayView::None
                 && !state.cmd_menu_dismissed
                 && state.pending_room_create.is_none()
@@ -884,6 +912,15 @@ async fn handle_key_event(
             state.scroll_offset = state.scroll_offset.saturating_sub(8);
         }
         KeyCode::Up => {
+            let mentions = state.mention_candidates();
+            if !mentions.is_empty() {
+                state.cmd_menu_selected = if state.cmd_menu_selected == 0 {
+                    mentions.len() - 1
+                } else {
+                    state.cmd_menu_selected - 1
+                };
+                return Ok(());
+            }
             if state.overlay == OverlayView::None
                 && !state.cmd_menu_dismissed
                 && state.pending_room_create.is_none()
@@ -902,6 +939,11 @@ async fn handle_key_event(
             state.history_prev();
         }
         KeyCode::Down => {
+            let mentions = state.mention_candidates();
+            if !mentions.is_empty() {
+                state.cmd_menu_selected = (state.cmd_menu_selected + 1) % mentions.len();
+                return Ok(());
+            }
             if state.overlay == OverlayView::None
                 && !state.cmd_menu_dismissed
                 && state.pending_room_create.is_none()
@@ -971,6 +1013,14 @@ async fn handle_key_event(
                         state.push_notice("ERR", format!("Room create failed: {e}"));
                     }
                 }
+                return Ok(());
+            }
+            // Enter on an active @mention inserts the highlighted name instead of sending.
+            let mentions = state.mention_candidates();
+            if !mentions.is_empty() {
+                let name = mentions[state.cmd_menu_selected.min(mentions.len() - 1)].clone();
+                crate::app::mentions::complete(&mut state.input, &mut state.cursor_pos, &name);
+                state.cmd_menu_selected = 0;
                 return Ok(());
             }
             // If user hit Enter on a partial slash command (like `/` or `/up`), autocomplete it.
@@ -1836,6 +1886,8 @@ async fn handle_packet(
             }
         }
         Packet::RoomClosed { room_id, reason } => {
+            // Wipe the stored channel too, otherwise it reappears after restart.
+            let _ = state.storage.delete_room(room_id);
             if let Some(room) = state.rooms.remove_room(room_id) {
                 state.push_notice("WARN", format!("Room #{} closed: {reason}", room.name));
                 if state.selected == SelectedConversation::Room(room_id) {
@@ -2558,8 +2610,97 @@ mod tests {
         assert!(saw_anon_typing, "outgoing typing must be anonymous");
     }
 
+    #[tokio::test]
+    async fn host_deletes_channel_only_after_confirmation() {
+        let mut state = test_state();
+        let (net_cmd, _rx) = mpsc::channel(8);
+        create_room_with_code(&mut state, "temp".into(), "code").unwrap();
+        let rid = state
+            .rooms
+            .list_rooms()
+            .iter()
+            .find(|r| r.name == "temp")
+            .unwrap()
+            .room_id;
+
+        handle_submit(&mut state, "/deletechannel".into(), &net_cmd)
+            .await
+            .unwrap();
+        assert_eq!(state.overlay, OverlayView::ConfirmDelete);
+        assert_eq!(state.pending_delete_room, Some(rid));
+
+        // Esc keeps the channel.
+        let esc = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        handle_key_event(&mut state, esc, &net_cmd).await.unwrap();
+        assert_eq!(state.overlay, OverlayView::None);
+        assert!(state.rooms.get_room(rid).is_some());
+
+        // Confirming removes it from memory and from storage.
+        handle_submit(&mut state, "/deletechannel".into(), &net_cmd)
+            .await
+            .unwrap();
+        let yes = crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        handle_key_event(&mut state, yes, &net_cmd).await.unwrap();
+        assert_eq!(state.overlay, OverlayView::None);
+        assert!(state.rooms.get_room(rid).is_none());
+        assert!(state
+            .storage
+            .list_rooms()
+            .unwrap()
+            .iter()
+            .all(|r| r.room_id != rid));
+        assert_eq!(state.selected, SelectedConversation::SystemLog);
+    }
+
+    #[tokio::test]
+    async fn mention_popup_completes_with_tab_and_enter() {
+        let mut state = test_state();
+        let (net_cmd, _rx) = mpsc::channel(8);
+        add_online_peer(&mut state, "lix");
+        add_online_peer(&mut state, "Bob");
+        state.select_conversation(SelectedConversation::SystemLog);
+
+        for ch in "@li".chars() {
+            handle_key_event(
+                &mut state,
+                crossterm::event::KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &net_cmd,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.mention_candidates(), vec!["lix".to_string()]);
+
+        let tab = crossterm::event::KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        handle_key_event(&mut state, tab, &net_cmd).await.unwrap();
+        assert_eq!(state.input, "@lix ");
+        assert_eq!(state.cursor_pos, state.input.len());
+
+        // Enter on the popup inserts the name instead of sending the message.
+        state.input = "@bo".to_string();
+        state.cursor_pos = state.input.len();
+        let before = state.messages.len();
+        let enter = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_key_event(&mut state, enter, &net_cmd).await.unwrap();
+        assert_eq!(state.input, "@Bob ");
+        assert_eq!(state.messages.len(), before);
+
+        // Your own username is never suggested.
+        state.input = "@al".to_string();
+        state.cursor_pos = state.input.len();
+        assert!(state.mention_candidates().is_empty());
+
+        // Esc dismisses the popup without touching the text.
+        state.input = "@l".to_string();
+        state.cursor_pos = state.input.len();
+        let esc = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        handle_key_event(&mut state, esc, &net_cmd).await.unwrap();
+        assert!(state.mention_candidates().is_empty());
+        assert_eq!(state.input, "@l");
+    }
+
     fn seed_completed_drop(state: &mut AppState, name: &str, bytes: &[u8], direction: &str) -> Uuid {
-        let dir = std::path::PathBuf::from("/tmp/opencode");
+        let dir = std::env::temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("offcord-view-test-{}-{name}", Uuid::new_v4()));
         std::fs::write(&path, bytes).unwrap();
@@ -2618,7 +2759,7 @@ mod tests {
 
     #[test]
     fn text_preview_rejects_binary_and_oversized_files() {
-        let dir = std::path::PathBuf::from("/tmp/opencode");
+        let dir = std::env::temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join(format!("offcord-bin-{}.dat", Uuid::new_v4()));
         std::fs::write(&bin, [b'a', 0, b'b']).unwrap();

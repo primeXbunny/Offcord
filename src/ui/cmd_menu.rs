@@ -10,6 +10,7 @@ const BG: Color = Color::Rgb(16, 18, 24);
 const POPUP_BG: Color = Color::Rgb(20, 24, 36);
 const ACCENT: Color = Color::Rgb(108, 132, 255);
 const CYAN: Color = Color::Rgb(56, 189, 248);
+const GREEN: Color = Color::Rgb(74, 222, 128);
 const TEXT: Color = Color::Rgb(226, 232, 240);
 const MUTED: Color = Color::Rgb(130, 142, 162);
 
@@ -31,6 +32,7 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/invite",     usage: "/invite <USER>",           desc: "Invite a peer to the active room",         takes_args: true },
     SlashCmd { name: "/kick",       usage: "/kick <USER>",             desc: "Remove member & rotate key (host)",        takes_args: true },
     SlashCmd { name: "/leave",      usage: "/leave",                   desc: "Leave the current room",                   takes_args: false },
+    SlashCmd { name: "/deletechannel", usage: "/deletechannel [ROOM]",  desc: "Delete a channel you host (confirmed)",     takes_args: true },
     SlashCmd { name: "/msg",        usage: "/msg <USER> <TEXT>",       desc: "Send an encrypted direct message",         takes_args: true },
     SlashCmd { name: "/file",       usage: "/file <PATH>",             desc: "Offer a file to active DM peer",           takes_args: true },
     SlashCmd { name: "/accept",     usage: "/accept <ID>",             desc: "Accept incoming file transfer",            takes_args: true },
@@ -156,6 +158,56 @@ pub fn render_cmd_menu(
     }
     // Fill remaining row background on selected item nicely via Paragraph default style.
     let _ = TEXT;
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Renders the floating `@` mention autocomplete popup right above the composer.
+pub fn render_mention_menu(
+    frame: &mut Frame<'_>,
+    composer_rect: Rect,
+    matches: &[String],
+    selected: usize,
+) {
+    let Some((rect, start, end)) = popup_layout(composer_rect, matches.len(), selected) else {
+        return;
+    };
+    let sel = selected.min(matches.len().saturating_sub(1));
+
+    let title = format!(" MENTION ({}/{}) • ↑↓ Tab Enter ", sel + 1, matches.len());
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(GREEN))
+        .style(Style::default().bg(POPUP_BG));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let mut lines = Vec::with_capacity(end - start);
+    for (idx, name) in matches.iter().enumerate().take(end).skip(start) {
+        let is_sel = idx == sel;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} @{name} ", if is_sel { "▸" } else { " " }),
+                if is_sel {
+                    Style::default()
+                        .bg(GREEN)
+                        .fg(BG)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT)
+                },
+            ),
+            Span::styled(
+                if is_sel { "Tab/Enter to insert " } else { "" },
+                Style::default().fg(MUTED),
+            ),
+        ]));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

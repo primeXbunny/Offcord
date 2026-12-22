@@ -337,10 +337,17 @@ pub fn open_file_externally(path: &Path) -> Result<()> {
         c.arg(path);
         c
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    // Windows: `explorer <path>` opens the file with its default app and, unlike
+    // `cmd /C start`, never interprets shell metacharacters in the file name.
+    #[cfg(windows)]
     let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]);
+        let mut c = Command::new("explorer");
+        c.arg(path);
+        c
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
         c.arg(path);
         c
     };
@@ -417,6 +424,58 @@ pub fn open_drop_externally(state: &mut AppState, drop: &DropEntry) {
             format!("{e}. File is saved at {}", drop.file_path.display()),
         ),
     }
+}
+
+/// Host-only channel deletion: removes the room locally, wipes its stored key/members,
+/// and tells every member the channel is gone.
+pub async fn delete_channel(
+    state: &mut AppState,
+    room_id: Uuid,
+    net_cmd: &tokio::sync::mpsc::Sender<NetworkCommand>,
+) -> Result<()> {
+    if room_id == GLOBAL_ROOM_ID {
+        state.push_notice("INFO", "You cannot delete #global.");
+        return Ok(());
+    }
+    let Some(room) = state.rooms.get_room(room_id).cloned() else {
+        state.push_notice("ERR", "Channel no longer exists.");
+        return Ok(());
+    };
+    if !room.is_host(state.identity.installation_id) {
+        state.push_notice(
+            "ERR",
+            format!(
+                "Only the host can delete #{}. Use /leave to leave it.",
+                room.name
+            ),
+        );
+        return Ok(());
+    }
+    state.rooms.remove_room(room_id);
+    let _ = state.storage.delete_room(room_id);
+    let pkt = Packet::RoomClosed {
+        room_id,
+        reason: "channel deleted by host".into(),
+    };
+    for m in &room.members {
+        if m.peer_id != state.identity.installation_id {
+            let _ = net_cmd
+                .send(NetworkCommand::SendPacket {
+                    peer_id: m.peer_id,
+                    packet: pkt.clone(),
+                })
+                .await;
+        }
+    }
+    if state.selected == SelectedConversation::Room(room_id) {
+        state.select_conversation(SelectedConversation::SystemLog);
+    }
+    state.status_hint = format!("Deleted channel #{}", room.name);
+    state.push_notice(
+        "OK",
+        format!("Deleted channel #{} and notified its members.", room.name),
+    );
+    Ok(())
 }
 
 async fn handle_slash_command(
@@ -773,6 +832,45 @@ async fn handle_slash_command(
                 state.select_conversation(SelectedConversation::SystemLog);
                 state.push_notice("INFO", format!("Left room #{}.", room.name));
             }
+        }
+        "/deletechannel" | "/delchannel" => {
+            let rid = if !arg1.is_empty() {
+                match state.rooms.find_by_name(arg1) {
+                    Some(room) => room.room_id,
+                    None => {
+                        state.push_notice("ERR", format!("No channel named '{arg1}'."));
+                        return Ok(());
+                    }
+                }
+            } else if let SelectedConversation::Room(rid) = state.selected {
+                rid
+            } else {
+                state.push_notice(
+                    "ERR",
+                    "Usage: /deletechannel [ROOM] — or switch to the channel first.",
+                );
+                return Ok(());
+            };
+            if rid == GLOBAL_ROOM_ID {
+                state.push_notice("INFO", "You cannot delete #global.");
+                return Ok(());
+            }
+            let Some(room) = state.rooms.get_room(rid) else {
+                state.push_notice("ERR", "Channel no longer exists.");
+                return Ok(());
+            };
+            if !room.is_host(state.identity.installation_id) {
+                state.push_notice(
+                    "ERR",
+                    format!(
+                        "Only the host can delete #{}. Use /leave to leave it.",
+                        room.name
+                    ),
+                );
+                return Ok(());
+            }
+            state.pending_delete_room = Some(rid);
+            state.overlay = OverlayView::ConfirmDelete;
         }
         "/invite" => {
             let SelectedConversation::Room(rid) = state.selected.clone() else {

@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod events;
+pub mod mentions;
 pub mod runtime;
 pub mod state;
 

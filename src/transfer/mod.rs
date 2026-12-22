@@ -324,6 +324,9 @@ impl TransferManager {
             let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o644));
         }
 
+        // Close the handle before finalizing: Windows refuses to rename an open file.
+        drop(f);
+
         let new_offset = offset + bytes.len() as u64;
         t.bytes_transferred = new_offset;
         let elapsed = t.started_at.elapsed().as_secs_f64().max(0.05);
@@ -422,7 +425,14 @@ pub fn compute_file_sha256(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Strict filename sanitization preventing path traversal, hidden spoofed dirs, and control chars.
+/// Windows reserved device names (case-insensitive, also reserved with an extension).
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Strict filename sanitization preventing path traversal, hidden spoofed dirs, control chars,
+/// and names that cannot be created on Windows (invalid chars, reserved devices, trailing dots).
 pub fn sanitize_filename(raw: &str) -> Result<String> {
     if raw.contains('\0') {
         bail!("filename contains NUL byte");
@@ -439,13 +449,30 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
     let cleaned: String = base
         .chars()
         .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        // Replace characters Windows forbids in file names so received drops work on every OS.
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
         .take(180)
         .collect();
+    // Windows silently strips trailing dots/spaces; do it explicitly and consistently.
+    let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         bail!("sanitized filename is empty");
     }
     // Prefix leading dot so attackers cannot silently drop `.bashrc` or similar dotfiles.
-    let safe = if cleaned.starts_with('.') {
+    let cleaned = if cleaned.starts_with('.') {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    };
+    // Avoid Windows reserved device names (CON, NUL, COM1, ... even with an extension).
+    let stem = cleaned.split('.').next().unwrap_or("").to_lowercase();
+    let safe = if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
         format!("_{cleaned}")
     } else {
         cleaned
@@ -490,6 +517,21 @@ mod tests {
         assert_eq!(sanitize_filename(".bashrc").unwrap(), "_.bashrc");
         assert!(sanitize_filename("..").is_err());
         assert!(sanitize_filename("bad\0name").is_err());
+    }
+
+    #[test]
+    fn sanitize_makes_names_windows_safe() {
+        // Characters Windows forbids are replaced instead of failing the drop on write.
+        assert_eq!(sanitize_filename("report:2024?.pdf").unwrap(), "report_2024_.pdf");
+        assert_eq!(sanitize_filename("a<b>c|d\"e*f.txt").unwrap(), "a_b_c_d_e_f.txt");
+        // Trailing dots/spaces are illegal on Windows.
+        assert_eq!(sanitize_filename("notes.txt.  ").unwrap(), "notes.txt");
+        // Reserved device names are escaped, even with an extension or different case.
+        assert_eq!(sanitize_filename("CON").unwrap(), "_CON");
+        assert_eq!(sanitize_filename("nul.txt").unwrap(), "_nul.txt");
+        assert_eq!(sanitize_filename("Com1.log").unwrap(), "_Com1.log");
+        // A normal name is untouched.
+        assert_eq!(sanitize_filename("holiday photo.jpg").unwrap(), "holiday photo.jpg");
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub enum OverlayView {
     Drops,
     /// Scrollable in-terminal text preview of a completed Drop.
     FileText,
+    /// Confirmation dialog before deleting a channel.
+    ConfirmDelete,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +156,8 @@ pub struct AppState {
     pub pending_outgoing_connects: HashMap<Uuid, Uuid>,
     /// Deferred flag when a connect request arrives during Phoenix Mode.
     pub pending_connect_popup: bool,
+    /// Room awaiting host confirmation before deletion (`OverlayView::ConfirmDelete`).
+    pub pending_delete_room: Option<Uuid>,
     /// Selected index inside the completed Drops popup.
     pub drops_selected: usize,
     /// In-terminal text preview shown when `overlay == OverlayView::FileText`.
@@ -263,6 +267,7 @@ impl AppState {
             pending_connect_queue: HashMap::new(),
             pending_outgoing_connects: HashMap::new(),
             pending_connect_popup: false,
+            pending_delete_room: None,
             drops_selected: 0,
             file_preview: None,
             discovered_at: HashMap::new(),
@@ -399,6 +404,46 @@ impl AppState {
                 updated_at: t.updated_at,
             })
             .filter(|d| d.file_path.is_file())
+            .collect()
+    }
+
+    /// Usernames available for `@mention` autocomplete (self excluded, blocked peers skipped).
+    pub fn mention_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .peers
+            .values()
+            .filter(|p| p.trust != PeerTrust::Blocked)
+            .map(|p| p.identity.username.clone())
+            .collect();
+        for room in self.rooms.list_rooms() {
+            for member in &room.members {
+                if member.peer_id != self.identity.installation_id {
+                    names.push(member.username.clone());
+                }
+            }
+        }
+        names.retain(|n| !n.eq_ignore_ascii_case(&self.identity.username) && !n.is_empty());
+        names.sort_by_key(|n| n.to_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
+    }
+
+    /// Matching `@mention` suggestions for the token currently being typed.
+    pub fn mention_candidates(&self) -> Vec<String> {
+        if self.overlay != OverlayView::None
+            || self.pending_room_name
+            || self.pending_room_create.is_some()
+            || self.cmd_menu_dismissed
+        {
+            return Vec::new();
+        }
+        let Some(query) = crate::app::mentions::query_before_cursor(&self.input, self.cursor_pos)
+        else {
+            return Vec::new();
+        };
+        crate::app::mentions::matches(query, &self.mention_names())
+            .into_iter()
+            .cloned()
             .collect()
     }
 

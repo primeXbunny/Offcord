@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
 use std::time::Instant;
@@ -269,16 +270,38 @@ fn read_net_dev() -> Vec<(String, u64, u64, u64, u64)> {
     out
 }
 
-fn read_disks() -> Vec<DiskMetrics> {
-    let mut mounts = vec!["/"];
-    if std::path::Path::new("/home").exists() {
-        mounts.push("/home");
+fn disk_mounts() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        // Check the system drive plus any other drive letters that exist.
+        let mut mounts = Vec::new();
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        for letter in 'A'..='Z' {
+            let root = format!("{letter}:\\");
+            if letter.to_string().eq_ignore_ascii_case(system.trim_end_matches(':'))
+                || std::path::Path::new(&root).exists()
+            {
+                mounts.push(root);
+            }
+        }
+        mounts
     }
+    #[cfg(not(windows))]
+    {
+        let mut mounts = vec!["/".to_string()];
+        if std::path::Path::new("/home").exists() {
+            mounts.push("/home".to_string());
+        }
+        mounts
+    }
+}
+
+fn read_disks() -> Vec<DiskMetrics> {
     let mut out = Vec::new();
-    for m in mounts {
-        if let Some((total, avail)) = statvfs_bytes(m) {
+    for m in disk_mounts() {
+        if let Some((total, avail)) = statvfs_bytes(&m) {
             out.push(DiskMetrics {
-                mount: m.to_string(),
+                mount: m,
                 total_bytes: total,
                 available_bytes: avail,
             });
@@ -287,6 +310,43 @@ fn read_disks() -> Vec<DiskMetrics> {
     out
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDiskFreeSpaceExW(
+        directory_name: *const u16,
+        free_bytes_available_to_caller: *mut u64,
+        total_number_of_bytes: *mut u64,
+        total_number_of_free_bytes: *mut u64,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn statvfs_bytes(path: &str) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_to_caller: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free_total: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_to_caller,
+            &mut total,
+            &mut free_total,
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some((total, free_to_caller))
+    }
+}
+
+#[cfg(unix)]
 fn statvfs_bytes(path: &str) -> Option<(u64, u64)> {
     let c_path = CString::new(path).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
