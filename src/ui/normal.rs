@@ -69,6 +69,7 @@ pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
         OverlayView::Help => render_help_overlay(frame, area),
         OverlayView::Settings => render_settings_overlay(frame, area, state),
         OverlayView::Update => crate::ui::update_modal::render_update_modal(frame, area, state),
+        OverlayView::ConnectRequest => render_connect_request_overlay(frame, area, state),
         OverlayView::None => {}
     }
 }
@@ -697,7 +698,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  F2                Toggle members/transfers panel"),
         Line::from("  Ctrl+Q / Ctrl+C   Quit Offcord gracefully"),
         Line::from(""),
-        Line::from("  /connect IP[:P]   Connect manually to a LAN peer"),
+        Line::from("  /connect USER|IP  Request chat with user or connect to LAN IP"),
         Line::from("  /block USER       Block & disconnect a peer"),
         Line::from("  /disconnect USER  Disconnect active session"),
         Line::from("  /users            List known, online & discovered peers"),
@@ -775,6 +776,103 @@ fn render_settings_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
                 .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
         ),
         popup,
+    );
+}
+
+fn render_connect_request_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let Some(req) = state.incoming_connect_requests.first() else {
+        return;
+    };
+
+    let total = state.incoming_connect_requests.len();
+    let card_w = 58u16.min(area.width.saturating_sub(4)).max(32);
+    let card_h = if req.message.is_some() { 11u16 } else { 10u16 }
+        .min(area.height.saturating_sub(2))
+        .max(8);
+    let card = Rect::new(
+        area.x + area.width.saturating_sub(card_w) / 2,
+        area.y + area.height.saturating_sub(card_h) / 2,
+        card_w,
+        card_h,
+    );
+
+    let title = if total > 1 {
+        format!(" ● CONNECTION REQUEST (1/{total}) ")
+    } else {
+        " ● CONNECTION REQUEST ".to_string()
+    };
+
+    frame.render_widget(Clear, card);
+    frame.render_widget(
+        Block::default()
+            .title(Span::styled(
+                title,
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(ratatui::layout::Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::default().fg(CYAN))
+            .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
+        card,
+    );
+
+    let inner = Rect::new(
+        card.x + 2,
+        card.y + 1,
+        card.width.saturating_sub(4),
+        card.height.saturating_sub(2),
+    );
+    if inner.height < 4 {
+        return;
+    }
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("@{}", req.from_username),
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" wants to connect & chat", Style::default().fg(TEXT)),
+        ]),
+        Line::from(Span::styled(
+            format!("Verified Ed25519 fp: {}", req.from_fingerprint),
+            Style::default().fg(MUTED),
+        )),
+        Line::from(""),
+    ];
+
+    if let Some(msg) = &req.message {
+        lines.push(Line::from(Span::styled(
+            format!("\"{msg}\""),
+            Style::default().fg(CYAN).add_modifier(Modifier::ITALIC),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            " [ Y / Enter ] Accept ",
+            Style::default()
+                .bg(GREEN)
+                .fg(BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("     "),
+        Span::styled(
+            " [ N / Esc ] Decline ",
+            Style::default()
+                .bg(RED)
+                .fg(BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(ratatui::layout::Alignment::Center)
+            .wrap(Wrap { trim: true }),
+        inner,
     );
 }
 

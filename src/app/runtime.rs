@@ -12,7 +12,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::app::commands::{create_room_with_code, handle_submit, parse_connect_addr};
-use crate::app::state::{AppState, OverlayView, PeerEntry, SelectedConversation, UpdatePopup, UpdatePopupStatus};
+use crate::app::state::{
+    AppState, IncomingConnectRequest, OverlayView, PeerEntry, SelectedConversation, UpdatePopup,
+    UpdatePopupStatus,
+};
 use crate::config::{AppConfig, APP_VERSION, DEFAULT_TCP_PORT};
 use crate::identity::PeerTrust;
 use crate::messaging::{open_direct_edit, open_direct_message, seal_direct_message, verify_delete};
@@ -499,7 +502,7 @@ async fn handle_key_event(
         } else {
             // Reload active conversation so messages received during Phoenix show immediately.
             state.reload_current_conversation();
-            // Surface any update popup that arrived silently while Phoenix Mode was active.
+            // Surface any update popup or connect request that arrived silently while Phoenix Mode was active.
             if state.pending_update_popup {
                 state.pending_update_popup = false;
                 if let Some(ref mut popup) = state.update_popup {
@@ -509,6 +512,9 @@ async fn handle_key_event(
                     state.update_anim_tick = 0;
                     state.overlay = OverlayView::Update;
                 }
+            } else if state.pending_connect_popup && !state.incoming_connect_requests.is_empty() {
+                state.pending_connect_popup = false;
+                state.overlay = OverlayView::ConnectRequest;
             }
         }
         return Ok(());
@@ -536,7 +542,56 @@ async fn handle_key_event(
         }
     }
 
-    // 3b. While Update modal is open, R/Enter restarts on Updated; Esc cancels countdown & closes.
+    // 3b. While ConnectRequest popup is open, Y/Enter accepts & opens DM; N/Esc declines.
+    if state.overlay == OverlayView::ConnectRequest {
+        let respond = match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Some(true),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(false),
+            _ => None,
+        };
+        if let Some(accepted) = respond {
+            if !state.incoming_connect_requests.is_empty() {
+                let req = state.incoming_connect_requests.remove(0);
+                let _ = net_cmd
+                    .send(NetworkCommand::SendPacket {
+                        peer_id: req.from_peer_id,
+                        packet: Packet::ConnectResponse {
+                            request_id: req.request_id,
+                            accepted,
+                            reason: if accepted {
+                                None
+                            } else {
+                                Some("Declined by user".to_string())
+                            },
+                            timestamp: Utc::now(),
+                        },
+                    })
+                    .await;
+                if accepted {
+                    state.push_notice(
+                        "OK",
+                        format!("Accepted connection request from @{}. Opening DM.", req.from_username),
+                    );
+                    state.status_hint = format!("Connected with @{}", req.from_username);
+                    state.select_conversation(SelectedConversation::DirectPeer(req.from_peer_id));
+                } else {
+                    state.push_notice(
+                        "INFO",
+                        format!("Declined connection request from @{}.", req.from_username),
+                    );
+                }
+            }
+            state.overlay = if state.incoming_connect_requests.is_empty() {
+                OverlayView::None
+            } else {
+                OverlayView::ConnectRequest
+            };
+            return Ok(());
+        }
+        return Ok(());
+    }
+
+    // 3c. While Update modal is open, R/Enter restarts on Updated; Esc cancels countdown & closes.
     if state.overlay == OverlayView::Update {
         let is_updated = state
             .update_popup
@@ -804,6 +859,32 @@ async fn handle_network_event(
                 false,
             );
 
+            // If user ran `/connect <username>` while peer was offline/discovered, send request now.
+            if info.trust != PeerTrust::Blocked {
+                if let Some(msg_opt) = state.pending_connect_queue.remove(&pid) {
+                    let request_id = Uuid::new_v4();
+                    state.pending_outgoing_connects.insert(request_id, pid);
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: pid,
+                            packet: Packet::ConnectRequest {
+                                request_id,
+                                from_username: state.identity.username.clone(),
+                                message: msg_opt,
+                                timestamp: Utc::now(),
+                            },
+                        })
+                        .await;
+                    state.push_notice(
+                        "INFO",
+                        format!(
+                            "Sent connection request to @{}. Waiting for Accept / Decline...",
+                            info.identity.username
+                        ),
+                    );
+                }
+            }
+
             // Flush any offline queued direct messages for this peer.
             if info.trust != PeerTrust::Blocked {
                 if let Ok(queued) = state.storage.get_queued_direct_messages(pid) {
@@ -876,6 +957,80 @@ async fn handle_packet(
     }
 
     match packet {
+        Packet::ConnectRequest {
+            request_id,
+            message,
+            timestamp,
+            ..
+        } => {
+            let safe_msg = message
+                .map(|m| m.chars().filter(|c| !c.is_control()).take(180).collect::<String>())
+                .filter(|m| !m.trim().is_empty());
+            // Deduplicate pending requests from the same peer.
+            state
+                .incoming_connect_requests
+                .retain(|r| r.from_peer_id != from);
+            state.incoming_connect_requests.push(IncomingConnectRequest {
+                request_id,
+                from_peer_id: from,
+                from_username: sender.identity.username.clone(),
+                from_fingerprint: sender.identity.short_fingerprint(),
+                message: safe_msg,
+                received_at: timestamp,
+            });
+            state.push_notice(
+                "INFO",
+                format!(
+                    "Connection request from @{} (press Y to accept, N to decline).",
+                    sender.identity.username
+                ),
+            );
+            state.notifications.push(
+                "REQ",
+                format!("Connection request from @{}", sender.identity.username),
+                false,
+            );
+            if state.phoenix.is_active() {
+                state.pending_connect_popup = true;
+            } else {
+                state.overlay = OverlayView::ConnectRequest;
+            }
+        }
+        Packet::ConnectResponse {
+            request_id,
+            accepted,
+            reason,
+            ..
+        } => {
+            let matched = state
+                .pending_outgoing_connects
+                .get(&request_id)
+                .map(|pid| *pid == from)
+                .unwrap_or(false);
+            if matched {
+                state.pending_outgoing_connects.remove(&request_id);
+            }
+            if accepted {
+                state.push_notice(
+                    "OK",
+                    format!("@{} accepted your connection request! Opening DM.", sender.identity.username),
+                );
+                state.status_hint = format!("@{} accepted — chatting in DM", sender.identity.username);
+                if !state.phoenix.is_active() {
+                    state.select_conversation(SelectedConversation::DirectPeer(from));
+                }
+            } else {
+                let why = reason
+                    .filter(|r| !r.trim().is_empty())
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                state.push_notice(
+                    "WARN",
+                    format!("@{} declined your connection request{why}.", sender.identity.username),
+                );
+                state.status_hint = format!("@{} declined request", sender.identity.username);
+            }
+        }
         Packet::DirectMessage {
             msg_id,
             timestamp,

@@ -144,3 +144,37 @@ fn update_popup_renders_in_normal_mode_and_stays_hidden_in_phoenix() {
     assert!(!decoy.contains("OFFCORD UPDATED"));
     assert!(!decoy.contains("pipx"));
 }
+
+#[test]
+fn connect_request_popup_renders_and_stays_hidden_in_phoenix() {
+    use offcord::app::state::{IncomingConnectRequest, OverlayView};
+
+    let cfg = AppConfig::default();
+    let storage = Storage::open_in_memory().unwrap();
+    let id = LocalIdentity::generate("Bunny".into(), "host".into());
+    let mut state = AppState::new(cfg, id, storage);
+    state.incoming_connect_requests.push(IncomingConnectRequest {
+        request_id: uuid::Uuid::new_v4(),
+        from_peer_id: uuid::Uuid::new_v4(),
+        from_username: "Jk".into(),
+        from_fingerprint: "ABCD-1234".into(),
+        message: Some("Hey want to chat?".into()),
+        received_at: chrono::Utc::now(),
+    });
+    state.overlay = OverlayView::ConnectRequest;
+
+    let backend = TestBackend::new(100, 30);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| render_app(f, &state)).unwrap();
+    let normal = buffer_text(&term);
+    assert!(normal.contains("CONNECTION REQUEST"));
+    assert!(normal.contains("@Jk"));
+    assert!(normal.contains("Accept"));
+    assert!(normal.contains("Decline"));
+
+    state.phoenix.enter(Some(PhoenixTheme::Monitor));
+    term.draw(|f| render_app(f, &state)).unwrap();
+    let decoy = buffer_text(&term);
+    assert!(!decoy.contains("CONNECTION REQUEST"));
+    assert!(!decoy.contains("@Jk"));
+}

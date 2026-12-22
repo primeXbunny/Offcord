@@ -27,6 +27,17 @@ pub enum OverlayView {
     Help,
     Settings,
     Update,
+    ConnectRequest,
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingConnectRequest {
+    pub request_id: Uuid,
+    pub from_peer_id: Uuid,
+    pub from_username: String,
+    pub from_fingerprint: String,
+    pub message: Option<String>,
+    pub received_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +116,14 @@ pub struct AppState {
     pub update_anim_tick: usize,
     /// Set when Offcord should cleanly shut down and re-exec the newly installed binary.
     pub should_restart: bool,
+    /// FIFO queue of incoming `/connect <username>` requests awaiting Accept/Decline.
+    pub incoming_connect_requests: Vec<IncomingConnectRequest>,
+    /// Optional greeting message to send as `ConnectRequest` right after `PeerConnected`.
+    pub pending_connect_queue: HashMap<Uuid, Option<String>>,
+    /// Outgoing request IDs awaiting response: request_id -> target peer_id.
+    pub pending_outgoing_connects: HashMap<Uuid, Uuid>,
+    /// Deferred flag when a connect request arrives during Phoenix Mode.
+    pub pending_connect_popup: bool,
 
     pub selected: SelectedConversation,
     pub messages: Vec<StoredMessage>,
@@ -196,6 +215,10 @@ impl AppState {
             pending_update_popup: false,
             update_anim_tick: 0,
             should_restart: false,
+            incoming_connect_requests: Vec::new(),
+            pending_connect_queue: HashMap::new(),
+            pending_outgoing_connects: HashMap::new(),
+            pending_connect_popup: false,
             selected: SelectedConversation::Room(GLOBAL_ROOM_ID),
             messages: Vec::new(),
             system_notices: Vec::new(),

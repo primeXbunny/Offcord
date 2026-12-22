@@ -107,6 +107,20 @@ pub enum Packet {
         reason: String,
     },
 
+    // --- Explicit Connection / Chat Requests ---
+    ConnectRequest {
+        request_id: Uuid,
+        from_username: String,
+        message: Option<String>,
+        timestamp: DateTime<Utc>,
+    },
+    ConnectResponse {
+        request_id: Uuid,
+        accepted: bool,
+        reason: Option<String>,
+        timestamp: DateTime<Utc>,
+    },
+
     // --- End-to-End Encrypted Direct Messaging ---
     DirectMessage {
         msg_id: Uuid,

@@ -327,25 +327,127 @@ async fn handle_slash_command(
                     )
                 })
                 .collect();
-            if lines.is_empty() && state.discovered.is_empty() {
-                state.push_notice("INFO", "No peers found yet. Use /connect IP or check Wi-Fi isolation.");
+            let mut disc_list: Vec<_> = state.discovered.values().cloned().collect();
+            disc_list.sort_by_key(|d| d.username.to_lowercase());
+            if lines.is_empty() && disc_list.is_empty() {
+                state.push_notice("INFO", "No peers found yet. Use /connect <USER|IP> or check Wi-Fi isolation.");
             }
             for (level, text) in lines {
                 state.push_notice(level, text);
             }
+            for d in disc_list {
+                state.push_notice(
+                    "INFO",
+                    format!(
+                        "+ @{} [discovered via {}] addr={} — run /connect {}",
+                        d.username, d.source, d.addr, d.username
+                    ),
+                );
+            }
         }
         "/connect" => {
             if arg1.is_empty() {
-                state.push_notice("ERR", "Usage: /connect <IP[:PORT]>");
+                state.push_notice("ERR", "Usage: /connect <USER | IP[:PORT]> [MESSAGE]");
                 return Ok(());
             }
-            match parse_connect_addr(arg1, DEFAULT_TCP_PORT) {
-                Ok(addr) => {
-                    state.push_notice("INFO", format!("Connecting to {addr}..."));
-                    let _ = net_cmd.send(NetworkCommand::Connect { addr }).await;
-                }
-                Err(e) => state.push_notice("ERR", e.to_string()),
+            // 1. Direct IP[:PORT] connection.
+            if let Ok(addr) = parse_connect_addr(arg1, DEFAULT_TCP_PORT) {
+                state.push_notice("INFO", format!("Connecting to {addr}..."));
+                let _ = net_cmd.send(NetworkCommand::Connect { addr }).await;
+                return Ok(());
             }
+
+            let msg_opt = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.chars().take(180).collect::<String>())
+            };
+            let query = arg1.trim().trim_start_matches('@').to_lowercase();
+
+            // 2. Online peer -> send ConnectRequest immediately.
+            if let Some(peer) = state.find_peer_by_query(arg1).filter(|p| p.online).cloned() {
+                if peer.trust == PeerTrust::Blocked {
+                    state.push_notice("ERR", format!("@{} is blocked.", peer.identity.username));
+                    return Ok(());
+                }
+                let request_id = Uuid::new_v4();
+                state
+                    .pending_outgoing_connects
+                    .insert(request_id, peer.identity.installation_id);
+                let _ = net_cmd
+                    .send(NetworkCommand::SendPacket {
+                        peer_id: peer.identity.installation_id,
+                        packet: Packet::ConnectRequest {
+                            request_id,
+                            from_username: state.identity.username.clone(),
+                            message: msg_opt,
+                            timestamp: Utc::now(),
+                        },
+                    })
+                    .await;
+                state.push_notice(
+                    "INFO",
+                    format!(
+                        "Sent connection request to @{}. Waiting for Accept / Decline...",
+                        peer.identity.username
+                    ),
+                );
+                state.status_hint = format!("Waiting for @{} to respond...", peer.identity.username);
+                return Ok(());
+            }
+
+            // 3. Discovered LAN peer -> dial immediately (even if our UUID > theirs) and send ConnectRequest on connect.
+            let discovered_match = state
+                .discovered
+                .values()
+                .find(|d| d.username.to_lowercase() == query)
+                .or_else(|| {
+                    state.discovered.values().find(|d| {
+                        d.username.to_lowercase().starts_with(&query)
+                            || d.installation_id.to_string().starts_with(&query)
+                    })
+                })
+                .cloned();
+            if let Some(disc) = discovered_match {
+                state
+                    .pending_connect_queue
+                    .insert(disc.installation_id, msg_opt);
+                let _ = net_cmd
+                    .send(NetworkCommand::Connect { addr: disc.addr })
+                    .await;
+                state.push_notice(
+                    "INFO",
+                    format!(
+                        "Connecting to discovered @{} ({}) and sending chat request...",
+                        disc.username, disc.addr
+                    ),
+                );
+                state.status_hint = format!("Connecting to @{}...", disc.username);
+                return Ok(());
+            }
+
+            // 4. Saved offline peer with known address -> dial and send ConnectRequest on connect.
+            if let Some(peer) = state.find_peer_by_query(arg1).cloned() {
+                if let Some(addr) = peer.addr {
+                    state
+                        .pending_connect_queue
+                        .insert(peer.identity.installation_id, msg_opt);
+                    let _ = net_cmd.send(NetworkCommand::Connect { addr }).await;
+                    state.push_notice(
+                        "INFO",
+                        format!(
+                            "Dialing @{} ({addr}) and sending chat request...",
+                            peer.identity.username
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+
+            state.push_notice(
+                "ERR",
+                format!("No peer named '{arg1}' found. Run /users or use /connect <IP[:PORT]>."),
+            );
         }
         "/disconnect" => {
             let target = if arg1.is_empty() {
