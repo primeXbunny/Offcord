@@ -10,6 +10,8 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const MDNS_SERVICE_TYPE: &str = "_offcord._tcp.local.";
 pub const DISCOVERY_MAGIC: &str = "OFFCORD_DISCOVER_V1";
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+/// Display name used when Anonymous Mode hides the real username from peers.
+pub const ANONYMOUS_DISPLAY_NAME: &str = "Anonymous";
 
 /// UDP broadcast beacon packet (untrusted until TCP TLS + mutual Ed25519 auth completes).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +133,9 @@ pub enum Packet {
         nonce: [u8; 12],
         /// Ed25519 signature over msg_id || sender_id || recipient_id || timestamp || nonce || ciphertext.
         signature: Vec<u8>,
+        /// When true, display the sender as "Anonymous" (bound into the AEAD AAD).
+        #[serde(default)]
+        anonymous: bool,
     },
     MessageAck {
         msg_id: Uuid,
@@ -157,10 +162,14 @@ pub enum Packet {
         emoji: String,
         remove: bool,
         timestamp: DateTime<Utc>,
+        #[serde(default)]
+        anonymous: bool,
     },
     Typing {
         room_id: Option<Uuid>,
         is_typing: bool,
+        #[serde(default)]
+        anonymous: bool,
     },
 
     // --- Host-managed Group Rooms ---
@@ -214,6 +223,9 @@ pub enum Packet {
         ciphertext_b64: String,
         nonce: [u8; 12],
         signature: Vec<u8>,
+        /// When true, display the sender as "Anonymous" (bound into the AEAD AAD).
+        #[serde(default)]
+        anonymous: bool,
     },
     RoomClosed {
         room_id: Uuid,

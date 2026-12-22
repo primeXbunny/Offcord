@@ -1,18 +1,19 @@
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::app::state::{AppState, OverlayView, SelectedConversation};
+use crate::app::state::{AppState, DropEntry, FilePreview, OverlayView, SelectedConversation};
 use crate::config::DEFAULT_TCP_PORT;
 use crate::identity::PeerTrust;
 use crate::messaging::{seal_delete, seal_direct_edit, seal_direct_message};
 use crate::network::diagnostics::format_bytes;
 use crate::network::NetworkCommand;
 use crate::phoenix::PhoenixTheme;
-use crate::protocol::Packet;
+use crate::protocol::{Packet, ANONYMOUS_DISPLAY_NAME};
 use crate::rooms::{seal_global_message, seal_room_message, RoomStateBackend, GLOBAL_ROOM_ID, GLOBAL_ROOM_NAME};
 use crate::security::{validate_room_name, validate_text_message};
 use crate::storage::StoredMessage;
@@ -83,6 +84,12 @@ pub async fn send_direct_text(
 
     let msg_id = Uuid::new_v4();
     let now = Utc::now();
+    let anonymous = state.anonymous_mode;
+    let display_name = if anonymous {
+        ANONYMOUS_DISPLAY_NAME.to_string()
+    } else {
+        state.identity.username.clone()
+    };
     let delivery_status = if peer.online { "sent" } else { "queued" };
 
     let stored = StoredMessage {
@@ -90,7 +97,7 @@ pub async fn send_direct_text(
         conversation_id: peer_id,
         is_room: false,
         sender_id: state.identity.installation_id,
-        sender_name: state.identity.username.clone(),
+        sender_name: display_name,
         recipient_id: Some(peer_id),
         content: text.clone(),
         timestamp: now,
@@ -106,7 +113,15 @@ pub async fn send_direct_text(
     }
 
     if peer.online {
-        let pkt = seal_direct_message(&state.identity, &peer.identity, msg_id, &text, now, reply_to)?;
+        let pkt = seal_direct_message(
+            &state.identity,
+            &peer.identity,
+            msg_id,
+            &text,
+            now,
+            reply_to,
+            anonymous,
+        )?;
         let _ = net_cmd
             .send(NetworkCommand::SendPacket {
                 peer_id,
@@ -132,6 +147,12 @@ pub async fn send_room_text(
     if room_id == GLOBAL_ROOM_ID {
         let msg_id = Uuid::new_v4();
         let now = Utc::now();
+        let anonymous = state.anonymous_mode;
+        let display_name = if anonymous {
+            ANONYMOUS_DISPLAY_NAME.to_string()
+        } else {
+            state.identity.username.clone()
+        };
         let targets: Vec<_> = state
             .peers
             .values()
@@ -145,7 +166,7 @@ pub async fn send_room_text(
             conversation_id: GLOBAL_ROOM_ID,
             is_room: true,
             sender_id: state.identity.installation_id,
-            sender_name: state.identity.username.clone(),
+            sender_name: display_name,
             recipient_id: None,
             content: text.clone(),
             timestamp: now,
@@ -172,6 +193,7 @@ pub async fn send_room_text(
                     &text,
                     now,
                     reply_to,
+                    anonymous,
                 ) {
                     let _ = net_cmd
                         .send(NetworkCommand::SendPacket {
@@ -202,14 +224,28 @@ pub async fn send_room_text(
 
     let msg_id = Uuid::new_v4();
     let now = Utc::now();
-    let pkt = seal_room_message(&state.identity, &room, msg_id, &text, now, reply_to)?;
+    let anonymous = state.anonymous_mode;
+    let pkt = seal_room_message(
+        &state.identity,
+        &room,
+        msg_id,
+        &text,
+        now,
+        reply_to,
+        anonymous,
+    )?;
+    let display_name = if anonymous {
+        ANONYMOUS_DISPLAY_NAME.to_string()
+    } else {
+        state.identity.username.clone()
+    };
 
     let stored = StoredMessage {
         msg_id,
         conversation_id: room_id,
         is_room: true,
         sender_id: state.identity.installation_id,
-        sender_name: state.identity.username.clone(),
+        sender_name: display_name,
         recipient_id: None,
         content: text,
         timestamp: now,
@@ -278,6 +314,109 @@ pub fn create_room_with_code(
         format!("Created room #{name}. Members can join with /room <secret-code>."),
     );
     Ok(())
+}
+
+const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
+const MAX_PREVIEW_LINES: usize = 2000;
+const MAX_PREVIEW_LINE_CHARS: usize = 240;
+
+/// Launch the OS default viewer for a completed Drop without blocking the TUI loop.
+pub fn open_file_externally(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        anyhow::bail!("file no longer exists: {}", path.display());
+    }
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c.arg(path);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn()
+        .map(|_| ())
+        .with_context(|| format!("could not launch default viewer for {}", path.display()))
+}
+
+/// Read a small UTF-8 text file for in-terminal viewing. Returns `Ok(None)` for binary/oversized files.
+pub fn load_text_preview(path: &Path) -> Result<Option<Vec<String>>> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_PREVIEW_BYTES {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    let Some(text) = String::from_utf8(bytes).ok() else {
+        return Ok(None);
+    };
+    let lines = text
+        .lines()
+        .take(MAX_PREVIEW_LINES)
+        .map(|l| l.chars().take(MAX_PREVIEW_LINE_CHARS).collect::<String>())
+        .collect();
+    Ok(Some(lines))
+}
+
+/// Find a completed Drop by transfer-ID prefix or file-name substring.
+pub fn find_drop(state: &AppState, query: &str) -> Option<DropEntry> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    state.completed_drops().into_iter().find(|d| {
+        d.transfer_id.to_string().starts_with(&q) || d.file_name.to_lowercase().contains(&q)
+    })
+}
+
+pub fn view_drop_in_tui(state: &mut AppState, drop: &DropEntry) {
+    match load_text_preview(&drop.file_path) {
+        Ok(Some(lines)) => {
+            state.file_preview = Some(FilePreview {
+                title: drop.file_name.clone(),
+                path: drop.file_path.clone(),
+                lines,
+                scroll: 0,
+            });
+            state.overlay = OverlayView::FileText;
+        }
+        Ok(None) => state.push_notice(
+            "INFO",
+            format!(
+                "{} is binary or too large for TUI preview — press O to open with your system viewer.",
+                drop.file_name
+            ),
+        ),
+        Err(e) => state.push_notice("ERR", format!("Cannot read {}: {e}", drop.file_name)),
+    }
+}
+
+pub fn open_drop_externally(state: &mut AppState, drop: &DropEntry) {
+    match open_file_externally(&drop.file_path) {
+        Ok(()) => state.push_notice(
+            "OK",
+            format!("Opened {} in your system viewer: {}", drop.file_name, drop.file_path.display()),
+        ),
+        Err(e) => state.push_notice(
+            "ERR",
+            format!("{e}. File is saved at {}", drop.file_path.display()),
+        ),
+    }
 }
 
 async fn handle_slash_command(
@@ -512,7 +651,7 @@ async fn handle_slash_command(
                 return Ok(());
             }
             if rest.is_empty() {
-                // Prompt interactively for a secret code (masked in the composer).
+                // Prompt interactively for a secret code (masked in a small popup).
                 state.pending_room_create = Some(name.clone());
                 state.status_hint = format!(
                     "Enter secret code for #{name} and press Enter (Esc to cancel)"
@@ -1005,6 +1144,32 @@ async fn handle_slash_command(
                 }
             }
         }
+        "/drops" => {
+            state.drops_selected = 0;
+            state.overlay = OverlayView::Drops;
+        }
+        "/view" => {
+            let query = if arg1.is_empty() { rest } else { arg1 };
+            let Some(drop) = find_drop(state, query) else {
+                state.push_notice(
+                    "ERR",
+                    "Usage: /view <DROP_ID|NAME> — or press F3 / /drops to browse completed drops.",
+                );
+                return Ok(());
+            };
+            view_drop_in_tui(state, &drop);
+        }
+        "/open" => {
+            let query = if arg1.is_empty() { rest } else { arg1 };
+            let Some(drop) = find_drop(state, query) else {
+                state.push_notice(
+                    "ERR",
+                    "Usage: /open <DROP_ID|NAME> — or press F3 / /drops to browse completed drops.",
+                );
+                return Ok(());
+            };
+            open_drop_externally(state, &drop);
+        }
         "/edit" => {
             if arg1.is_empty() || rest.is_empty() {
                 state.push_notice("ERR", "Usage: /edit <MSG_ID_PREFIX> <NEW_TEXT>");
@@ -1077,11 +1242,17 @@ async fn handle_slash_command(
                 state.push_notice("ERR", "Message ID not found.");
                 return Ok(());
             };
+            let anonymous = state.anonymous_mode;
+            let display_name = if anonymous {
+                ANONYMOUS_DISPLAY_NAME
+            } else {
+                state.identity.username.as_str()
+            };
             state.storage.toggle_reaction(
                 msg.msg_id,
                 rest,
                 state.identity.installation_id,
-                &state.identity.username,
+                display_name,
                 false,
             )?;
             let room_id = if msg.is_room {
@@ -1095,6 +1266,7 @@ async fn handle_slash_command(
                 emoji: rest.to_string(),
                 remove: false,
                 timestamp: Utc::now(),
+                anonymous,
             };
             if let SelectedConversation::DirectPeer(pid) = state.selected {
                 let _ = net_cmd

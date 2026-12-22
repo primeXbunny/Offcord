@@ -113,6 +113,7 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 3. **Encrypted messaging:** Direct messages and `#global` are encrypted end-to-end (X25519 + HKDF-SHA256 + ChaCha20-Poly1305) and signed.
 4. **Rooms & transfers:** Private rooms use secret codes (Argon2id-hashed). File transfers are chunked and verified with SHA-256.
 5. **Phoenix Mode:** `F12` switches to a realistic package-install decoy screen while networking/transfers continue in the background.
+6. **Anonymous Mode:** `Alt+A` hides your display name — outgoing DMs, `#global`, room messages, reactions, and typing indicators show `@Anonymous` to everyone, while Ed25519/TLS authentication still uses your real installation key (display-level privacy, not cryptographic unlinkability).
 
 ## Security
 
@@ -135,9 +136,10 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 | Shortcut / Command | Description |
 | :--- | :--- |
 | `F12` / `Ctrl+P` | Toggle Phoenix Mode (package-install decoy screen) |
+| `Alt+A` | Toggle Anonymous Mode (your name is hidden from peers) |
 | `Tab` / `Shift+Tab` | Switch between `#global`, status, rooms, and DMs |
-| `PgUp` / `PgDn`, `F1`, `F2` | Scroll history, help, members/transfers panel |
-| `/create ROOM [CODE]` | Create a private room (masked code prompt if omitted) |
+| `PgUp` / `PgDn`, `F1`, `F2`, `F3` | Scroll history, help, members/transfers panel, view received files |
+| `/create ROOM [CODE]` | Create a private room (small popup prompts for name & masked code if omitted) |
 | `/room CODE` | Join a private room by secret code |
 | `/join ROOM [CODE]`, `/invite USER`, `/kick USER`, `/leave` | Manage custom rooms |
 | `/msg USER TEXT` | Send an encrypted direct message |
@@ -145,6 +147,7 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 | `/users`, `/me`, `/ping USER`, `/network` | Inspect peers, identity, latency, and interfaces |
 | `/file PATH` | Offer a file to the active DM peer |
 | `/accept`, `/reject`, `/pause`, `/resume`, `/cancel <ID>` | Control file transfers |
+| `/drops`, `/view <ID|NAME>`, `/open <ID|NAME>` | Browse, preview (in TUI), or open received files |
 | `/edit`, `/delete`, `/reply`, `/react <ID> ...` | Message actions |
 | `/search TEXT`, `/history` | Search local history |
 | `/update` | Check for updates and rebuild (when available) |

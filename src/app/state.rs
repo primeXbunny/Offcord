@@ -28,6 +28,29 @@ pub enum OverlayView {
     Settings,
     Update,
     ConnectRequest,
+    /// Browser for completed Offcord Drops (view / open received files).
+    Drops,
+    /// Scrollable in-terminal text preview of a completed Drop.
+    FileText,
+}
+
+#[derive(Debug, Clone)]
+pub struct FilePreview {
+    pub title: String,
+    pub path: std::path::PathBuf,
+    pub lines: Vec<String>,
+    pub scroll: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct DropEntry {
+    pub transfer_id: Uuid,
+    pub file_name: String,
+    pub file_path: std::path::PathBuf,
+    pub file_size: u64,
+    pub sha256: String,
+    pub direction: String,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +96,7 @@ pub struct PeerEntry {
     pub encrypted_tls: bool,
     pub source: String, // "mdns", "udp", "manual", "saved"
     pub typing_until: Option<Instant>,
+    pub typing_anonymous: bool,
     pub unread: usize,
 }
 
@@ -130,6 +154,10 @@ pub struct AppState {
     pub pending_outgoing_connects: HashMap<Uuid, Uuid>,
     /// Deferred flag when a connect request arrives during Phoenix Mode.
     pub pending_connect_popup: bool,
+    /// Selected index inside the completed Drops popup.
+    pub drops_selected: usize,
+    /// In-terminal text preview shown when `overlay == OverlayView::FileText`.
+    pub file_preview: Option<FilePreview>,
     /// First time each currently-discovered peer was seen (for fallback auto-dial).
     pub discovered_at: HashMap<Uuid, Instant>,
     /// Last automatic TCP dial timestamp per discovered peer (prevents beacon spam).
@@ -146,6 +174,8 @@ pub struct AppState {
     pub scroll_offset: usize,
     pub show_member_panel: bool,
     pub overlay: OverlayView,
+    /// When true, outgoing messages display as "Anonymous" to both sender and peers.
+    pub anonymous_mode: bool,
     pub should_quit: bool,
     pub status_hint: String,
 }
@@ -188,6 +218,7 @@ impl AppState {
                         encrypted_tls: false,
                         source: "saved".to_string(),
                         typing_until: None,
+                        typing_anonymous: false,
                         unread: 0,
                     },
                 );
@@ -232,6 +263,8 @@ impl AppState {
             pending_connect_queue: HashMap::new(),
             pending_outgoing_connects: HashMap::new(),
             pending_connect_popup: false,
+            drops_selected: 0,
+            file_preview: None,
             discovered_at: HashMap::new(),
             last_auto_dial: HashMap::new(),
             selected: SelectedConversation::Room(GLOBAL_ROOM_ID),
@@ -244,6 +277,7 @@ impl AppState {
             scroll_offset: 0,
             show_member_panel,
             overlay: OverlayView::None,
+            anonymous_mode: false,
             should_quit: false,
             status_hint: "#global (auto-joined) • /help for commands • F12: Phoenix Mode".to_string(),
         };
@@ -345,6 +379,27 @@ impl AppState {
                 .then_with(|| a.identity.username.to_lowercase().cmp(&b.identity.username.to_lowercase()))
         });
         list
+    }
+
+    /// Completed verified drops whose file still exists on disk, newest first.
+    /// Uses SQLite so received files remain viewable after a restart.
+    pub fn completed_drops(&self) -> Vec<DropEntry> {
+        let Ok(rows) = self.storage.list_transfers(100) else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter(|t| t.state == "completed" && t.direction == "receive")
+            .map(|t| DropEntry {
+                transfer_id: t.transfer_id,
+                file_name: t.file_name,
+                file_path: std::path::PathBuf::from(t.file_path),
+                file_size: t.file_size,
+                sha256: t.sha256,
+                direction: t.direction,
+                updated_at: t.updated_at,
+            })
+            .filter(|d| d.file_path.is_file())
+            .collect()
     }
 
     pub fn find_peer_by_query(&self, query: &str) -> Option<&PeerEntry> {

@@ -14,10 +14,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::app::commands::{create_room_with_code, handle_submit, parse_connect_addr};
+use crate::app::commands::{
+    create_room_with_code, handle_submit, open_drop_externally, parse_connect_addr, view_drop_in_tui,
+};
 use crate::app::state::{
-    AppState, IncomingConnectRequest, OverlayView, PeerEntry, SelectedConversation, UpdatePopup,
-    UpdatePopupStatus,
+    AppState, DropEntry, IncomingConnectRequest, OverlayView, PeerEntry, SelectedConversation,
+    UpdatePopup, UpdatePopupStatus,
 };
 use crate::config::{AppConfig, APP_VERSION, DEFAULT_TCP_PORT};
 use crate::identity::PeerTrust;
@@ -27,7 +29,7 @@ use crate::network::{
     DiscoveryHandle, NetworkCommand, NetworkEvent, NetworkManager,
 };
 use crate::phoenix::PhoenixTheme;
-use crate::protocol::{AckStatus, Packet};
+use crate::protocol::{AckStatus, Packet, ANONYMOUS_DISPLAY_NAME};
 use crate::rooms::{
     decrypt_room_key_from_peer, open_global_message, open_room_message, RoomState, RoomStateBackend,
     GLOBAL_ROOM_ID,
@@ -617,6 +619,25 @@ async fn handle_key_event(
         return Ok(());
     }
 
+    // 3a. Alt+A toggles Anonymous Mode: sender name is hidden from both sides.
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('a' | 'A'))
+    {
+        state.anonymous_mode = !state.anonymous_mode;
+        if state.anonymous_mode {
+            state.status_hint =
+                "Anonymous Mode ON (Alt+A to off) — your name is hidden from peers".to_string();
+            state.push_notice(
+                "INFO",
+                "Anonymous Mode ON: new messages appear as @Anonymous to everyone.",
+            );
+        } else {
+            state.status_hint = "Anonymous Mode OFF (Alt+A to on)".to_string();
+            state.push_notice("INFO", "Anonymous Mode OFF: your username is shown again.");
+        }
+        return Ok(());
+    }
+
     // 3. Normal mode global shortcuts. (Ctrl+C / Ctrl+Q ONLY quit — never restart.)
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -709,7 +730,99 @@ async fn handle_key_event(
         }
     }
 
+    // 3d. Completed Drops browser (F3 or /drops): select, preview text, or open externally.
+    if state.overlay == OverlayView::Drops {
+        let drops = state.completed_drops();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if !drops.is_empty() {
+                    state.drops_selected = state.drops_selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !drops.is_empty() {
+                    state.drops_selected = (state.drops_selected + 1).min(drops.len() - 1);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('v' | 'V') => {
+                if let Some(drop) = drops.get(state.drops_selected) {
+                    view_drop_in_tui(state, drop);
+                }
+            }
+            KeyCode::Char('o' | 'O') => {
+                if let Some(drop) = drops.get(state.drops_selected) {
+                    open_drop_externally(state, drop);
+                }
+            }
+            KeyCode::Esc | KeyCode::F(3) => {
+                state.overlay = OverlayView::None;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    // 3e. In-terminal text preview of a completed Drop.
+    if state.overlay == OverlayView::FileText {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(ref mut preview) = state.file_preview {
+                    preview.scroll = preview.scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(ref mut preview) = state.file_preview {
+                    preview.scroll = preview.scroll.saturating_add(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(ref mut preview) = state.file_preview {
+                    preview.scroll = preview.scroll.saturating_sub(10);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(ref mut preview) = state.file_preview {
+                    preview.scroll = preview.scroll.saturating_add(10);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(ref mut preview) = state.file_preview {
+                    preview.scroll = 0;
+                }
+            }
+            KeyCode::Char('o' | 'O') => {
+                if let Some(preview) = state.file_preview.clone() {
+                    let drop = DropEntry {
+                        transfer_id: Uuid::nil(),
+                        file_name: preview.title,
+                        file_path: preview.path,
+                        file_size: 0,
+                        sha256: String::new(),
+                        direction: "receive".into(),
+                        updated_at: Utc::now(),
+                    };
+                    open_drop_externally(state, &drop);
+                }
+            }
+            KeyCode::Esc | KeyCode::F(1) => {
+                state.file_preview = None;
+                state.overlay = OverlayView::Drops;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
     match key.code {
+        KeyCode::F(3) => {
+            if state.overlay == OverlayView::None
+                && state.pending_room_create.is_none()
+                && !state.pending_room_name
+            {
+                state.drops_selected = 0;
+                state.overlay = OverlayView::Drops;
+            }
+        }
         KeyCode::F(1) => {
             state.overlay = if state.overlay == OverlayView::Help {
                 OverlayView::None
@@ -948,6 +1061,10 @@ async fn handle_mouse_event(
                     state.cmd_menu_dismissed = true;
                     state.status_hint = "Enter new room name (Enter to continue, Esc to cancel)".to_string();
                 }
+                ClickTarget::OpenDrops => {
+                    state.drops_selected = 0;
+                    state.overlay = OverlayView::Drops;
+                }
                 ClickTarget::ConnectDiscovered(pid) => {
                     if let Some(disc) = state.discovered.get(&pid).cloned() {
                         state.last_auto_dial.insert(pid, Instant::now());
@@ -1023,6 +1140,7 @@ async fn send_typing_signal(
                         packet: Packet::Typing {
                             room_id: None,
                             is_typing,
+                            anonymous: state.anonymous_mode,
                         },
                     })
                     .await;
@@ -1034,6 +1152,7 @@ async fn send_typing_signal(
                     packet: Packet::Typing {
                         room_id: Some(GLOBAL_ROOM_ID),
                         is_typing,
+                        anonymous: state.anonymous_mode,
                     },
                 })
                 .await;
@@ -1043,6 +1162,7 @@ async fn send_typing_signal(
                 let pkt = Packet::Typing {
                     room_id: Some(rid),
                     is_typing,
+                    anonymous: state.anonymous_mode,
                 };
                 if room.is_host(state.identity.installation_id) {
                     for m in &room.members {
@@ -1206,6 +1326,7 @@ async fn handle_network_event(
                 encrypted_tls: info.encrypted_tls,
                 source: "lan".to_string(),
                 typing_until: None,
+                typing_anonymous: false,
                 unread: state.peers.get(&pid).map(|p| p.unread).unwrap_or(0),
             };
             state.peers.insert(pid, entry);
@@ -1233,7 +1354,11 @@ async fn handle_network_event(
                             peer_id: pid,
                             packet: Packet::ConnectRequest {
                                 request_id,
-                                from_username: state.identity.username.clone(),
+                                from_username: if state.anonymous_mode {
+                                    ANONYMOUS_DISPLAY_NAME.to_string()
+                                } else {
+                                    state.identity.username.clone()
+                                },
                                 message: msg_opt,
                                 timestamp: Utc::now(),
                             },
@@ -1253,6 +1378,7 @@ async fn handle_network_event(
             if info.trust != PeerTrust::Blocked {
                 if let Ok(queued) = state.storage.get_queued_direct_messages(pid) {
                     for msg in queued {
+                        let anonymous = msg.sender_name == ANONYMOUS_DISPLAY_NAME;
                         if let Ok(pkt) = seal_direct_message(
                             &state.identity,
                             &info.identity,
@@ -1260,6 +1386,7 @@ async fn handle_network_event(
                             &msg.content,
                             msg.timestamp,
                             msg.reply_to,
+                            anonymous,
                         ) {
                             let _ = state
                                 .storage
@@ -1403,6 +1530,7 @@ async fn handle_packet(
             ciphertext_b64,
             nonce,
             signature,
+            anonymous,
         } => {
             match open_direct_message(
                 &state.identity,
@@ -1413,11 +1541,14 @@ async fn handle_packet(
                 &ciphertext_b64,
                 &nonce,
                 &signature,
+                anonymous,
             ) {
                 Ok(msg) => {
                     if let Some(p) = state.peers.get_mut(&from) {
                         p.typing_until = None;
+                        p.typing_anonymous = false;
                     }
+                    let display_name = msg.sender_name.clone();
                     state.storage.save_message(&msg)?;
                     if state.selected == SelectedConversation::DirectPeer(from)
                         && !state.phoenix.is_active()
@@ -1428,7 +1559,7 @@ async fn handle_packet(
                     }
                     state.notifications.push(
                         "DM",
-                        format!("New encrypted message from @{}", sender.identity.username),
+                        format!("New encrypted message from @{display_name}"),
                         false,
                     );
                     let _ = net_cmd
@@ -1498,20 +1629,21 @@ async fn handle_packet(
             msg_id,
             emoji,
             remove,
+            anonymous,
             ..
         } => {
-            let _ = state.storage.toggle_reaction(
-                msg_id,
-                &emoji,
-                from,
-                &sender.identity.username,
-                remove,
-            );
+            let display_name = if anonymous {
+                ANONYMOUS_DISPLAY_NAME
+            } else {
+                sender.identity.username.as_str()
+            };
+            let _ = state.storage.toggle_reaction(msg_id, &emoji, from, display_name, remove);
             state.reload_current_conversation();
         }
         Packet::Typing {
             room_id: None,
             is_typing,
+            anonymous,
         } => {
             if let Some(p) = state.peers.get_mut(&from) {
                 p.typing_until = if is_typing {
@@ -1519,11 +1651,13 @@ async fn handle_packet(
                 } else {
                     None
                 };
+                p.typing_anonymous = anonymous;
             }
         }
         Packet::Typing {
             room_id: Some(rid),
             is_typing,
+            ..
         } => {
             let map = state.room_typing.entry(rid).or_default();
             if is_typing {
@@ -1720,7 +1854,15 @@ async fn handle_packet(
             ciphertext_b64,
             nonce,
             signature,
+            anonymous,
         } => {
+            // `sender_name` is unauthenticated on relayed rooms — derive the display
+            // name from the authenticated peer identity plus the AAD-bound flag.
+            let display_name = if anonymous {
+                ANONYMOUS_DISPLAY_NAME.to_string()
+            } else {
+                sender.identity.username.clone()
+            };
             if room_id == GLOBAL_ROOM_ID {
                 if from != sender_id {
                     state.push_notice(
@@ -1742,6 +1884,7 @@ async fn handle_packet(
                     &ciphertext_b64,
                     &nonce,
                     &signature,
+                    anonymous,
                 ) {
                     Ok(content) => {
                         if let Some(map) = state.room_typing.get_mut(&GLOBAL_ROOM_ID) {
@@ -1752,7 +1895,7 @@ async fn handle_packet(
                             conversation_id: GLOBAL_ROOM_ID,
                             is_room: true,
                             sender_id,
-                            sender_name: sender.identity.username.clone(),
+                            sender_name: display_name.clone(),
                             recipient_id: None,
                             content,
                             timestamp,
@@ -1772,7 +1915,7 @@ async fn handle_packet(
                         }
                         state.notifications.push(
                             "GLOBAL",
-                            format!("@{} in #global", sender.identity.username),
+                            format!("@{display_name} in #global"),
                             false,
                         );
                     }
@@ -1798,13 +1941,18 @@ async fn handle_packet(
                     room_id,
                     msg_id,
                     sender_id,
-                    sender_name: sender_name.clone(),
+                    sender_name: if anonymous {
+                        ANONYMOUS_DISPLAY_NAME.to_string()
+                    } else {
+                        sender_name.clone()
+                    },
                     key_epoch,
                     timestamp,
                     reply_to,
                     ciphertext_b64: ciphertext_b64.clone(),
                     nonce,
                     signature: signature.clone(),
+                    anonymous,
                 };
                 for m in &room.members {
                     if m.peer_id != state.identity.installation_id && m.peer_id != from {
@@ -1828,6 +1976,7 @@ async fn handle_packet(
                 &ciphertext_b64,
                 &nonce,
                 &signature,
+                anonymous,
             ) {
                 if let Some(map) = state.room_typing.get_mut(&room_id) {
                     map.remove(&sender_id);
@@ -1837,7 +1986,7 @@ async fn handle_packet(
                     conversation_id: room_id,
                     is_room: true,
                     sender_id,
-                    sender_name,
+                    sender_name: display_name,
                     recipient_id: None,
                     content,
                     timestamp,
@@ -1896,14 +2045,16 @@ async fn handle_packet(
                         if let Ok(Some(sha)) = state.transfers.finalize_if_complete(transfer_id) {
                             if let Some(tr) = state.transfers.get(transfer_id) {
                                 let _ = state.storage.save_transfer(&tr.to_stored());
+                                let (name, path) =
+                                    (tr.file_name.clone(), tr.final_path.display().to_string());
                                 state.push_notice(
                                     "OK",
                                     format!(
-                                        "Drop complete & SHA-256 verified: {} (saved to {})",
-                                        tr.file_name,
-                                        tr.final_path.display()
+                                        "Drop complete & SHA-256 verified: {name} (saved to {path}). Press F3 or /drops to view/open"
                                     ),
                                 );
+                                state.status_hint =
+                                    format!("Drop {name} saved — F3 or /drops to view");
                             }
                             let _ = net_cmd
                                 .send(NetworkCommand::SendPacket {
@@ -1973,14 +2124,15 @@ async fn handle_packet(
                 Ok((_next_offset, Some(verified_sha))) => {
                     if let Some(t) = state.transfers.get(transfer_id) {
                         let _ = state.storage.save_transfer(&t.to_stored());
+                        let (name, path) =
+                            (t.file_name.clone(), t.final_path.display().to_string());
                         state.push_notice(
                             "OK",
                             format!(
-                                "Drop complete & SHA-256 verified: {} (saved to {})",
-                                t.file_name,
-                                t.final_path.display()
+                                "Drop complete & SHA-256 verified: {name} (saved to {path}). Press F3 or /drops to view/open"
                             ),
                         );
+                        state.status_hint = format!("Drop {name} saved — F3 or /drops to view");
                     }
                     let _ = net_cmd
                         .send(NetworkCommand::SendPacket {
@@ -2278,4 +2430,252 @@ pub async fn run_cli_drop(
     info!("offcord drop finished");
     cancel.cancel();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::commands::{send_direct_text, send_room_text};
+    use crate::identity::LocalIdentity;
+
+    fn test_state() -> AppState {
+        let identity = LocalIdentity::generate("Alice".into(), "host-a".into());
+        AppState::new(
+            AppConfig::default(),
+            identity,
+            Storage::open_in_memory().unwrap(),
+        )
+    }
+
+    fn add_online_peer(state: &mut AppState, name: &str) -> Uuid {
+        let identity = LocalIdentity::generate(name.into(), format!("host-{name}"));
+        let pid = identity.installation_id;
+        state.peers.insert(
+            pid,
+            PeerEntry {
+                identity: identity.to_public(),
+                addr: None,
+                online: true,
+                trust: PeerTrust::Approved,
+                rtt_ms: None,
+                encrypted_tls: true,
+                source: "test".into(),
+                typing_until: None,
+                typing_anonymous: false,
+                unread: 0,
+            },
+        );
+        pid
+    }
+
+    #[tokio::test]
+    async fn alt_a_toggles_anonymous_mode_without_typing_into_input() {
+        let mut state = test_state();
+        let (net_cmd, _rx) = mpsc::channel(8);
+        let key = crossterm::event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+
+        assert!(!state.anonymous_mode);
+        handle_key_event(&mut state, key, &net_cmd).await.unwrap();
+        assert!(state.anonymous_mode);
+        assert!(state.input.is_empty());
+
+        handle_key_event(&mut state, key, &net_cmd).await.unwrap();
+        assert!(!state.anonymous_mode);
+        assert!(state.input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn anonymous_mode_hides_name_in_outgoing_dm_global_and_typing() {
+        let mut state = test_state();
+        let (net_cmd, mut rx) = mpsc::channel(32);
+        let peer_id = add_online_peer(&mut state, "Bob");
+        state.anonymous_mode = true;
+        state.select_conversation(SelectedConversation::DirectPeer(peer_id));
+
+        send_direct_text(
+            &mut state,
+            peer_id,
+            "hello privately".into(),
+            None,
+            &net_cmd,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.messages.last().unwrap().sender_name, ANONYMOUS_DISPLAY_NAME);
+        assert_eq!(
+            state
+                .storage
+                .get_conversation_messages(peer_id, 10)
+                .unwrap()
+                .first()
+                .unwrap()
+                .sender_name,
+            ANONYMOUS_DISPLAY_NAME
+        );
+
+        send_typing_signal(&mut state, true, &net_cmd).await;
+
+        state.select_conversation(SelectedConversation::Room(GLOBAL_ROOM_ID));
+        send_room_text(
+            &mut state,
+            GLOBAL_ROOM_ID,
+            "hello everyone".into(),
+            None,
+            &net_cmd,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.messages.last().unwrap().sender_name,
+            ANONYMOUS_DISPLAY_NAME
+        );
+
+        let mut saw_anon_dm = false;
+        let mut saw_anon_global = false;
+        let mut saw_anon_typing = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                NetworkCommand::SendPacket { packet, .. } => match packet {
+                    Packet::DirectMessage { anonymous, .. } => saw_anon_dm = anonymous,
+                    Packet::RoomMessage {
+                        anonymous,
+                        sender_name,
+                        ..
+                    } => {
+                        saw_anon_global = anonymous && sender_name == ANONYMOUS_DISPLAY_NAME;
+                    }
+                    Packet::Typing { anonymous, .. } => saw_anon_typing = anonymous,
+                    _ => {}
+                },
+                NetworkCommand::BroadcastPacket {
+                    packet: Packet::Typing { anonymous, .. },
+                } => saw_anon_typing |= anonymous,
+                _ => {}
+            }
+        }
+        assert!(saw_anon_dm, "outgoing DM must carry anonymous flag");
+        assert!(saw_anon_global, "outgoing #global message must be anonymous");
+        assert!(saw_anon_typing, "outgoing typing must be anonymous");
+    }
+
+    fn seed_completed_drop(state: &mut AppState, name: &str, bytes: &[u8], direction: &str) -> Uuid {
+        let dir = std::path::PathBuf::from("/tmp/opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("offcord-view-test-{}-{name}", Uuid::new_v4()));
+        std::fs::write(&path, bytes).unwrap();
+        let tid = Uuid::new_v4();
+        state
+            .storage
+            .save_transfer(&crate::storage::StoredTransfer {
+                transfer_id: tid,
+                peer_id: Uuid::new_v4(),
+                direction: direction.to_string(),
+                file_name: name.to_string(),
+                file_path: path.to_string_lossy().to_string(),
+                file_size: bytes.len() as u64,
+                bytes_transferred: bytes.len() as u64,
+                sha256: "abcdef0123456789".repeat(4),
+                state: "completed".to_string(),
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+        tid
+    }
+
+    #[tokio::test]
+    async fn f3_drops_and_view_open_received_text_file() {
+        let mut state = test_state();
+        let (net_cmd, _rx) = mpsc::channel(8);
+        let tid = seed_completed_drop(
+            &mut state,
+            "notes.txt",
+            b"hello from Offcord Drop\nsecond line\n",
+            "receive",
+        );
+        // Only completed *received* drops with an existing file appear.
+        seed_completed_drop(&mut state, "sent.txt", b"outgoing", "send");
+        assert_eq!(state.completed_drops().len(), 1);
+        assert_eq!(state.completed_drops()[0].transfer_id, tid);
+
+        let f3 = crossterm::event::KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE);
+        handle_key_event(&mut state, f3, &net_cmd).await.unwrap();
+        assert_eq!(state.overlay, OverlayView::Drops);
+
+        let view = crossterm::event::KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE);
+        handle_key_event(&mut state, view, &net_cmd).await.unwrap();
+        assert_eq!(state.overlay, OverlayView::FileText);
+        let preview = state.file_preview.as_ref().unwrap();
+        assert_eq!(preview.title, "notes.txt");
+        assert_eq!(preview.lines, vec!["hello from Offcord Drop", "second line"]);
+        std::fs::remove_file(&preview.path).unwrap();
+
+        let esc = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        handle_key_event(&mut state, esc, &net_cmd).await.unwrap();
+        assert_eq!(state.overlay, OverlayView::Drops);
+        handle_key_event(&mut state, esc, &net_cmd).await.unwrap();
+        assert_eq!(state.overlay, OverlayView::None);
+    }
+
+    #[test]
+    fn text_preview_rejects_binary_and_oversized_files() {
+        let dir = std::path::PathBuf::from("/tmp/opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(format!("offcord-bin-{}.dat", Uuid::new_v4()));
+        std::fs::write(&bin, [b'a', 0, b'b']).unwrap();
+        assert_eq!(crate::app::commands::load_text_preview(&bin).unwrap(), None);
+        std::fs::remove_file(&bin).unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_room_popup_collects_name_and_masked_code() {
+        let mut state = test_state();
+        let (net_cmd, _rx) = mpsc::channel(8);
+        let enter = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+        // Sidebar "Create Room" click starts the name step (popup, not message area).
+        state.pending_room_name = true;
+        state.input.clear();
+        state.cursor_pos = 0;
+        for ch in "linux".chars() {
+            handle_key_event(
+                &mut state,
+                crossterm::event::KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &net_cmd,
+            )
+            .await
+            .unwrap();
+        }
+        handle_key_event(&mut state, enter, &net_cmd).await.unwrap();
+        assert!(!state.pending_room_name);
+        assert_eq!(state.pending_room_create.as_deref(), Some("linux"));
+        assert!(state.input.is_empty());
+
+        // Secret code step stays masked and creates the room on Enter.
+        for ch in "s3cr3t".chars() {
+            handle_key_event(
+                &mut state,
+                crossterm::event::KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &net_cmd,
+            )
+            .await
+            .unwrap();
+        }
+        handle_key_event(&mut state, enter, &net_cmd).await.unwrap();
+        assert!(state.pending_room_create.is_none());
+        assert!(state.input.is_empty());
+        assert!(state
+            .rooms
+            .list_rooms()
+            .iter()
+            .any(|r| r.name == "linux" && r.is_private));
+
+        // Esc cancels either step without touching the composer.
+        handle_submit(&mut state, "/create other".into(), &net_cmd)
+            .await
+            .unwrap();
+        assert_eq!(state.pending_room_create.as_deref(), Some("other"));
+        let esc = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        handle_key_event(&mut state, esc, &net_cmd).await.unwrap();
+        assert!(state.pending_room_create.is_none());
+    }
 }

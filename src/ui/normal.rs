@@ -33,6 +33,7 @@ pub enum ClickTarget {
     CreateRoom,
     ConnectDiscovered(uuid::Uuid),
     CommandSuggestion(usize),
+    OpenDrops,
 }
 
 fn workspace_layout(area: Rect, state: &AppState) -> (Rect, Rect, Rect, Option<Rect>, Rect) {
@@ -95,7 +96,10 @@ pub fn is_in_chat_pane(area: Rect, state: &AppState, col: u16, row: u16) -> bool
 
 /// Hit-tests a left click at `(col, row)` against clickable sidebar items, members, and `/` popup.
 pub fn hit_test(area: Rect, state: &AppState, col: u16, row: u16) -> Option<ClickTarget> {
-    if state.overlay != OverlayView::None {
+    if state.overlay != OverlayView::None
+        || state.pending_room_create.is_some()
+        || state.pending_room_name
+    {
         return None;
     }
     let (_, sidebar, center, right_panel, _) = workspace_layout(area, state);
@@ -223,6 +227,15 @@ pub fn hit_test(area: Rect, state: &AppState, col: u16, row: u16) -> Option<Clic
                 }
             }
         }
+        // Clicking anywhere in the DROPS panel opens the completed-drops viewer.
+        let drops = chunks[1];
+        if col > drops.x
+            && col < drops.x + drops.width.saturating_sub(1)
+            && row > drops.y
+            && row < drops.y + drops.height.saturating_sub(1)
+        {
+            return Some(ClickTarget::OpenDrops);
+        }
     }
 
     None
@@ -261,7 +274,13 @@ pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
         OverlayView::Settings => render_settings_overlay(frame, area, state),
         OverlayView::Update => crate::ui::update_modal::render_update_modal(frame, area, state),
         OverlayView::ConnectRequest => render_connect_request_overlay(frame, area, state),
-        OverlayView::None => {}
+        OverlayView::Drops => render_drops_overlay(frame, area, state),
+        OverlayView::FileText => render_file_text_overlay(frame, area, state),
+        OverlayView::None => {
+            if state.pending_room_name || state.pending_room_create.is_some() {
+                render_room_create_popup(frame, area, state);
+            }
+        }
     }
 }
 
@@ -295,8 +314,19 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  @{}  ", state.identity.username),
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            if state.anonymous_mode {
+                "  @Anonymous  ".to_string()
+            } else {
+                format!("  @{}  ", state.identity.username)
+            },
+            Style::default().fg(if state.anonymous_mode { AMBER } else { TEXT }).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if state.anonymous_mode { " ANON " } else { "" },
+            Style::default()
+                .bg(AMBER)
+                .fg(BG)
+                .add_modifier(Modifier::BOLD),
         ),
         lan_label,
         Span::styled(
@@ -543,8 +573,13 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             if let Some(p) = state.peers.get(pid) {
                 if let Some(until) = p.typing_until {
                     if until > std::time::Instant::now() {
+                        let name = if p.typing_anonymous {
+                            "Anonymous"
+                        } else {
+                            p.identity.username.as_str()
+                        };
                         lines.push(Line::from(Span::styled(
-                            format!("{} is typing...", p.identity.username),
+                            format!("{name} is typing..."),
                             Style::default().fg(CYAN),
                         )));
                     }
@@ -625,76 +660,40 @@ fn render_center(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         1
     };
 
-    // Composer input box
-    let composer_line = if let Some(ref room_name) = state.pending_room_create {
-        if state.input.is_empty() {
-            Line::from(vec![
-                Span::styled("🔒 ", Style::default().fg(AMBER)),
-                Span::styled(
-                    format!("Enter secret code for #{room_name} (Esc to cancel)..."),
-                    Style::default().fg(MUTED),
-                ),
-            ])
-        } else {
-            let masked = "•".repeat(state.input.chars().count());
-            Line::from(vec![
-                Span::styled("🔒 ", Style::default().fg(AMBER)),
-                Span::styled(masked, Style::default().fg(TEXT)),
-            ])
-        }
-    } else if state.pending_room_name {
-        let placeholder = "Enter new room name (Enter to continue, Esc to cancel)...";
-        if state.input.is_empty() {
-            Line::from(vec![
-                Span::styled("# ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled(placeholder, Style::default().fg(MUTED)),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled("# ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
-                Span::styled(&state.input, Style::default().fg(TEXT)),
-            ])
-        }
-    } else {
-        let placeholder = match &state.selected {
-            SelectedConversation::SystemLog => "Type / for commands, /connect USER, or click sidebar...",
-            _ => "Type a message or / for commands (Enter to send)...",
-        };
-        if state.input.is_empty() {
-            Line::from(vec![
-                Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Span::styled(placeholder, Style::default().fg(MUTED)),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Span::styled(&state.input, Style::default().fg(TEXT)),
-            ])
-        }
+    // Composer input box (always normal — room creation uses its own small popup).
+    let placeholder = match &state.selected {
+        SelectedConversation::SystemLog => "Type / for commands, /connect USER, or click sidebar...",
+        _ => "Type a message or / for commands (Enter to send)...",
     };
-    let border_color = if state.pending_room_create.is_some() {
-        AMBER
-    } else if state.pending_room_name {
-        CYAN
+    let composer_line = if state.input.is_empty() {
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(placeholder, Style::default().fg(MUTED)),
+        ])
     } else {
-        ACCENT
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(&state.input, Style::default().fg(TEXT)),
+        ])
     };
     frame.render_widget(
         Paragraph::new(composer_line).block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(border_color))
+                .border_style(Style::default().fg(ACCENT))
                 .style(Style::default().bg(SIDEBAR_BG)),
         ),
         chunks[composer_idx],
     );
 
-    // Position terminal cursor inside composer when active.
-    let inner_x = chunks[composer_idx].x + if state.pending_room_create.is_some() { 4 } else { 3 };
-    let inner_y = chunks[composer_idx].y + 1;
-    let cursor_chars = state.input[..state.cursor_pos].chars().count() as u16;
-    let max_x = chunks[composer_idx].x + chunks[composer_idx].width.saturating_sub(2);
-    frame.set_cursor_position((inner_x.saturating_add(cursor_chars).min(max_x), inner_y));
+    // Position terminal cursor inside composer unless the room-creation popup owns it.
+    if state.pending_room_create.is_none() && !state.pending_room_name {
+        let inner_x = chunks[composer_idx].x + 3;
+        let inner_y = chunks[composer_idx].y + 1;
+        let cursor_chars = state.input[..state.cursor_pos].chars().count() as u16;
+        let max_x = chunks[composer_idx].x + chunks[composer_idx].width.saturating_sub(2);
+        frame.set_cursor_position((inner_x.saturating_add(cursor_chars).min(max_x), inner_y));
+    }
 }
 
 fn render_message_lines<'a>(out: &mut Vec<Line<'a>>, state: &'a AppState) {
@@ -764,7 +763,14 @@ fn render_right_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let mut mem_lines: Vec<Line> = vec![Line::from(vec![
         Span::styled("● ", Style::default().fg(GREEN)),
         Span::styled(
-            format!("{} (you)", state.identity.username),
+            format!(
+                "{} (you)",
+                if state.anonymous_mode {
+                    "Anonymous"
+                } else {
+                    state.identity.username.as_str()
+                }
+            ),
             Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
         ),
     ])];
@@ -836,7 +842,7 @@ fn render_right_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Style::default().fg(MUTED),
         )));
         tx_lines.push(Line::from(Span::styled(
-            "Use /file <path>",
+            "F3 / /drops to view received",
             Style::default().fg(MUTED),
         )));
     } else {
@@ -890,6 +896,14 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Span::styled("| LAN ONLY | ", Style::default().fg(CYAN)),
         Span::styled("ENCRYPTED ", Style::default().fg(GREEN)),
         Span::styled(format!("| {disc} "), Style::default().fg(MUTED)),
+        Span::styled(
+            if state.anonymous_mode {
+                "| ANON ON (Alt+A) "
+            } else {
+                ""
+            },
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!("| {}", state.status_hint), Style::default().fg(MUTED)),
     ]);
     frame.render_widget(Paragraph::new(bar).style(Style::default().bg(SIDEBAR_BG)), area);
@@ -902,10 +916,12 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from(Span::styled("OFFCORD COMMANDS & SHORTCUTS", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
         Line::from(""),
         Line::from("  F12 / Ctrl+P      Toggle Phoenix Mode (System Monitor disguise)"),
+        Line::from("  Alt+A             Toggle Anonymous Mode (hide your name from peers)"),
         Line::from("  Tab / Shift+Tab   Switch conversation / channel"),
         Line::from("  PgUp / PgDn       Scroll message history"),
         Line::from("  F1                Toggle this help overlay"),
         Line::from("  F2                Toggle members/transfers panel"),
+        Line::from("  F3                View/open received files (Drops)"),
         Line::from("  Ctrl+Q / Ctrl+C   Quit Offcord gracefully"),
         Line::from(""),
         Line::from("  /connect USER|IP  Request chat with user or connect to LAN IP"),
@@ -925,6 +941,9 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /pause ID         Pause active file transfer"),
         Line::from("  /resume ID        Resume paused file transfer"),
         Line::from("  /cancel ID        Cancel file transfer"),
+        Line::from("  /drops            Browse & view received file drops"),
+        Line::from("  /view ID|NAME     Preview a received text file in terminal"),
+        Line::from("  /open ID|NAME     Open a received file in system viewer"),
         Line::from("  /edit ID TEXT     Edit your message (prefix ID shown in [brackets])"),
         Line::from("  /delete ID        Delete your message"),
         Line::from("  /react ID EMOJI   Add reaction to message"),
@@ -1083,6 +1102,283 @@ fn render_connect_request_overlay(frame: &mut Frame<'_>, area: Rect, state: &App
             .alignment(ratatui::layout::Alignment::Center)
             .wrap(Wrap { trim: true }),
         inner,
+    );
+}
+
+fn popup_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width.saturating_sub(4)).max(20);
+    let h = height.min(area.height.saturating_sub(2)).max(6);
+    Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    )
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!(
+            "{}…",
+            s.chars().take(max.saturating_sub(1)).collect::<String>()
+        )
+    }
+}
+
+/// Small centered dialog for creating a private room (name, then masked secret code).
+/// Rendered above the workspace so the message composer stays untouched.
+fn render_room_create_popup(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let (title, border, lines) = if let Some(ref room_name) = state.pending_room_create {
+        let value = if state.input.is_empty() {
+            Line::from(vec![
+                Span::styled("* ", Style::default().fg(AMBER)),
+                Span::styled("Enter secret code...", Style::default().fg(MUTED)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("* ", Style::default().fg(AMBER)),
+                Span::styled("•".repeat(state.input.chars().count()), Style::default().fg(TEXT)),
+            ])
+        };
+        (
+            " CREATE PRIVATE ROOM ",
+            AMBER,
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("Secret code for #{room_name}:"),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                )),
+                value,
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Share this code so peers can join with /room <code>",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled(
+                    " [Enter] Create room    [Esc] Cancel ",
+                    Style::default().fg(CYAN),
+                )),
+            ],
+        )
+    } else {
+        let value = if state.input.is_empty() {
+            Line::from(vec![
+                Span::styled("# ", Style::default().fg(CYAN)),
+                Span::styled("e.g. linux", Style::default().fg(MUTED)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("# ", Style::default().fg(CYAN)),
+                Span::styled(&state.input, Style::default().fg(TEXT)),
+            ])
+        };
+        (
+            " CREATE PRIVATE ROOM ",
+            CYAN,
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Room name:",
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                )),
+                value,
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Next you'll set a secret code for members to join.",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled(
+                    " [Enter] Continue    [Esc] Cancel ",
+                    Style::default().fg(CYAN),
+                )),
+            ],
+        )
+    };
+    let popup = popup_rect(56, 10, area);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(border).add_modifier(Modifier::BOLD),
+                ))
+                .title_alignment(ratatui::layout::Alignment::Center)
+                .borders(Borders::ALL)
+                .border_type(ratatui::widgets::BorderType::Rounded)
+                .border_style(Style::default().fg(border))
+                .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
+        ),
+        popup,
+    );
+    let inner = Rect::new(
+        popup.x + 1,
+        popup.y + 1,
+        popup.width.saturating_sub(2),
+        popup.height.saturating_sub(2),
+    );
+    let cursor_chars = state.input[..state.cursor_pos].chars().count() as u16;
+    let max_x = inner.x + inner.width.saturating_sub(1);
+    frame.set_cursor_position(((inner.x + 2 + cursor_chars).min(max_x), inner.y + 2));
+}
+
+/// Browse completed verified Drops and view/open received files.
+fn render_drops_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let drops = state.completed_drops();
+    let popup = popup_rect(78, 16, area);
+    frame.render_widget(Clear, popup);
+
+    let mut lines: Vec<Line> = Vec::new();
+    if drops.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "No completed drops yet.",
+            Style::default().fg(MUTED),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Send a file with /file <PATH> from the other peer; verified drops appear here.",
+            Style::default().fg(MUTED),
+        )));
+        lines.push(Line::from(""));
+    } else {
+        let max_show = 5usize;
+        let start = state
+            .drops_selected
+            .saturating_sub(max_show - 1)
+            .min(drops.len().saturating_sub(max_show));
+        lines.push(Line::from(Span::styled(
+            "Received files (newest first):",
+            Style::default().fg(MUTED),
+        )));
+        for (i, d) in drops.iter().skip(start).take(max_show).enumerate() {
+            let idx = start + i;
+            let selected = idx == state.drops_selected;
+            let short = &d.transfer_id.to_string()[..6];
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", if selected { ">" } else { " " }),
+                    Style::default()
+                        .fg(if selected { CYAN } else { MUTED })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("[{short}] "), Style::default().fg(CYAN)),
+                Span::styled(
+                    truncate_chars(&d.file_name, 40),
+                    Style::default()
+                        .fg(if selected { TEXT } else { MUTED })
+                        .add_modifier(if selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    format!(" ({})", format_bytes(d.file_size)),
+                    Style::default().fg(MUTED),
+                ),
+            ]));
+        }
+        if let Some(d) = drops.get(state.drops_selected) {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Path: ", Style::default().fg(MUTED)),
+                Span::styled(
+                    d.file_path.display().to_string(),
+                    Style::default().fg(GREEN),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("SHA-256: ", Style::default().fg(MUTED)),
+                Span::styled(
+                    format!("{}…", &d.sha256[..d.sha256.len().min(20)]),
+                    Style::default().fg(MUTED),
+                ),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " [↑/↓] Select   [V/Enter] View text   [O] Open in app   [Esc] Close ",
+        Style::default().fg(CYAN),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .title(Span::styled(
+                        " COMPLETED DROPS ",
+                        Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                    ))
+                    .title_alignment(ratatui::layout::Alignment::Center)
+                    .borders(Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(Style::default().fg(CYAN))
+                    .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
+            ),
+        popup,
+    );
+}
+
+/// In-terminal scrollable text view of a received file.
+fn render_file_text_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let Some(ref preview) = state.file_preview else {
+        return;
+    };
+    let popup = popup_rect(84, 24, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" VIEW: {} ", truncate_chars(&preview.title, 56)),
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ))
+        .title_alignment(ratatui::layout::Alignment::Center)
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(GREEN))
+        .style(Style::default().bg(SIDEBAR_BG).fg(TEXT));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    let text_lines: Vec<Line> = preview
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            Line::from(vec![
+                Span::styled(format!("{:>4} │ ", i + 1), Style::default().fg(MUTED)),
+                Span::styled(l.clone(), Style::default().fg(TEXT)),
+            ])
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(text_lines)
+            .scroll((preview.scroll, 0))
+            .wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                truncate_chars(&preview.path.display().to_string(), 46),
+                Style::default().fg(MUTED),
+            ),
+            Span::styled(
+                " [↑/↓/PgUp/PgDn] Scroll  [O] Open app  [Esc] Back ",
+                Style::default().fg(CYAN),
+            ),
+        ])),
+        chunks[1],
     );
 }
 

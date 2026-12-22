@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::identity::{LocalIdentity, PeerIdentity};
-use crate::protocol::Packet;
+use crate::protocol::{Packet, ANONYMOUS_DISPLAY_NAME};
 use crate::security::{
     aead_decrypt, aead_encrypt, derive_pairwise_key, sign_direct_message, sign_message_delete,
     sign_message_edit, verify_direct_message, verify_message_delete, verify_message_edit,
@@ -18,13 +18,14 @@ pub fn seal_direct_message(
     plaintext: &str,
     timestamp: DateTime<Utc>,
     reply_to: Option<Uuid>,
+    anonymous: bool,
 ) -> Result<Packet> {
     let key = derive_pairwise_key(
         &local.x25519_secret(),
         &local.x25519_public_bytes(),
         &peer.x25519_public,
     )?;
-    let aad = dm_aad(msg_id, local.installation_id, peer.installation_id);
+    let aad = dm_aad(msg_id, local.installation_id, peer.installation_id, anonymous);
     let (ciphertext_b64, nonce) = aead_encrypt(&key, plaintext.as_bytes(), &aad)?;
     let signature = sign_direct_message(
         &local.signing_key,
@@ -42,10 +43,12 @@ pub fn seal_direct_message(
         ciphertext_b64,
         nonce,
         signature,
+        anonymous,
     })
 }
 
 /// Verify signature and decrypt an incoming 1:1 direct message.
+#[allow(clippy::too_many_arguments)]
 pub fn open_direct_message(
     local: &LocalIdentity,
     sender: &PeerIdentity,
@@ -55,6 +58,7 @@ pub fn open_direct_message(
     ciphertext_b64: &str,
     nonce: &[u8; 12],
     signature: &[u8],
+    anonymous: bool,
 ) -> Result<StoredMessage> {
     let vk = sender.verifying_key()?;
     verify_direct_message(
@@ -72,16 +76,21 @@ pub fn open_direct_message(
         &local.x25519_public_bytes(),
         &sender.x25519_public,
     )?;
-    let aad = dm_aad(msg_id, sender.installation_id, local.installation_id);
+    let aad = dm_aad(msg_id, sender.installation_id, local.installation_id, anonymous);
     let plaintext = aead_decrypt(&key, ciphertext_b64, nonce, &aad)?;
     let content = String::from_utf8(plaintext).map_err(|_| anyhow::anyhow!("invalid UTF-8"))?;
+    let sender_name = if anonymous {
+        ANONYMOUS_DISPLAY_NAME.to_string()
+    } else {
+        sender.username.clone()
+    };
 
     Ok(StoredMessage {
         msg_id,
         conversation_id: sender.installation_id,
         is_room: false,
         sender_id: sender.installation_id,
-        sender_name: sender.username.clone(),
+        sender_name,
         recipient_id: Some(local.installation_id),
         content,
         timestamp,
@@ -174,11 +183,12 @@ pub fn verify_delete(
     verify_message_delete(&vk, msg_id, room_id, timestamp, signature)
 }
 
-fn dm_aad(msg_id: Uuid, sender_id: Uuid, recipient_id: Uuid) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(48);
+fn dm_aad(msg_id: Uuid, sender_id: Uuid, recipient_id: Uuid, anonymous: bool) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(49);
     aad.extend_from_slice(msg_id.as_bytes());
     aad.extend_from_slice(sender_id.as_bytes());
     aad.extend_from_slice(recipient_id.as_bytes());
+    aad.push(u8::from(anonymous));
     aad
 }
 
@@ -210,6 +220,7 @@ mod tests {
             "Hello Bob, offline LAN works!",
             now,
             None,
+            false,
         )
         .unwrap();
 
@@ -217,11 +228,13 @@ mod tests {
             ciphertext_b64,
             nonce,
             signature,
+            anonymous,
             ..
         } = pkt
         else {
             panic!("expected DirectMessage");
         };
+        assert!(!anonymous);
 
         let opened = open_direct_message(
             &bob,
@@ -232,6 +245,7 @@ mod tests {
             &ciphertext_b64,
             &nonce,
             &signature,
+            anonymous,
         )
         .unwrap();
         assert_eq!(opened.content, "Hello Bob, offline LAN works!");
@@ -248,6 +262,66 @@ mod tests {
             &ciphertext_b64,
             &nonce,
             &signature,
+            anonymous,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn anonymous_dm_hides_sender_and_binds_flag() {
+        let alice = LocalIdentity::generate("Alice".into(), "host-a".into());
+        let bob = LocalIdentity::generate("Bob".into(), "host-b".into());
+        let msg_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let pkt = seal_direct_message(
+            &alice,
+            &bob.to_public(),
+            msg_id,
+            "secret text",
+            now,
+            None,
+            true,
+        )
+        .unwrap();
+        let Packet::DirectMessage {
+            ciphertext_b64,
+            nonce,
+            signature,
+            anonymous,
+            ..
+        } = pkt
+        else {
+            panic!("expected DirectMessage");
+        };
+        assert!(anonymous);
+
+        let opened = open_direct_message(
+            &bob,
+            &alice.to_public(),
+            msg_id,
+            now,
+            None,
+            &ciphertext_b64,
+            &nonce,
+            &signature,
+            anonymous,
+        )
+        .unwrap();
+        assert_eq!(opened.content, "secret text");
+        assert_eq!(opened.sender_name, ANONYMOUS_DISPLAY_NAME);
+
+        // A relay stripping the anonymous flag must fail AEAD verification.
+        assert!(open_direct_message(
+            &bob,
+            &alice.to_public(),
+            msg_id,
+            now,
+            None,
+            &ciphertext_b64,
+            &nonce,
+            &signature,
+            false,
         )
         .is_err());
     }

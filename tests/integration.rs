@@ -111,6 +111,7 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
         "Hello everyone in #global!",
         global_now,
         None,
+        false,
     )
     .unwrap();
     mgr_a
@@ -131,6 +132,7 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
                     ciphertext_b64,
                     nonce,
                     signature,
+                    anonymous,
                     ..
                 } = packet
                 {
@@ -146,6 +148,7 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
                         &ciphertext_b64,
                         &nonce,
                         &signature,
+                        anonymous,
                     )
                     .unwrap();
                     assert_eq!(content, "Hello everyone in #global!");
@@ -167,6 +170,7 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
         "Hello over offline loopback TLS+E2EE!",
         now,
         None,
+        false,
     )
     .unwrap();
     mgr_a.send_packet(id_b.installation_id, pkt).await.unwrap();
@@ -182,6 +186,7 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
                     ciphertext_b64,
                     nonce,
                     signature,
+                    anonymous,
                 } = packet
                 {
                     assert_eq!(from, id_a.installation_id);
@@ -194,6 +199,7 @@ async fn two_real_tls_peers_authenticate_message_and_transfer_file() {
                         &ciphertext_b64,
                         &nonce,
                         &signature,
+                        anonymous,
                     )
                     .unwrap();
                     assert_eq!(opened.content, "Hello over offline loopback TLS+E2EE!");

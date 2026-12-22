@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::identity::{LocalIdentity, PeerIdentity};
-use crate::protocol::{Packet, RoomMemberInfo};
+use crate::protocol::{Packet, RoomMemberInfo, ANONYMOUS_DISPLAY_NAME};
 use crate::security::{
     aead_decrypt, aead_encrypt, derive_pairwise_key, generate_room_key, hash_password_argon2,
     sign_room_message, verify_password_argon2, verify_room_message,
@@ -294,8 +294,9 @@ pub fn seal_room_message(
     plaintext: &str,
     timestamp: DateTime<Utc>,
     reply_to: Option<Uuid>,
+    anonymous: bool,
 ) -> Result<Packet> {
-    let aad = room_aad(room.room_id, msg_id, room.key_epoch);
+    let aad = room_aad(room.room_id, msg_id, room.key_epoch, anonymous);
     let (ciphertext_b64, nonce) = aead_encrypt(&room.room_key, plaintext.as_bytes(), &aad)?;
     let signature = sign_room_message(
         &local.signing_key,
@@ -307,17 +308,23 @@ pub fn seal_room_message(
         &nonce,
         &ciphertext_b64,
     );
+    let sender_name = if anonymous {
+        ANONYMOUS_DISPLAY_NAME.to_string()
+    } else {
+        local.username.clone()
+    };
     Ok(Packet::RoomMessage {
         room_id: room.room_id,
         msg_id,
         sender_id: local.installation_id,
-        sender_name: local.username.clone(),
+        sender_name,
         key_epoch: room.key_epoch,
         timestamp,
         reply_to,
         ciphertext_b64,
         nonce,
         signature,
+        anonymous,
     })
 }
 
@@ -332,6 +339,7 @@ pub fn open_room_message(
     ciphertext_b64: &str,
     nonce: &[u8; 12],
     signature: &[u8],
+    anonymous: bool,
 ) -> Result<String> {
     if let Some(sender) = sender_opt {
         let vk = sender.verifying_key()?;
@@ -347,16 +355,17 @@ pub fn open_room_message(
             signature,
         )?;
     }
-    let aad = room_aad(room.room_id, msg_id, key_epoch);
+    let aad = room_aad(room.room_id, msg_id, key_epoch, anonymous);
     let pt = aead_decrypt(&room.room_key, ciphertext_b64, nonce, &aad)?;
     String::from_utf8(pt).context("invalid UTF-8 in room message")
 }
 
-fn room_aad(room_id: Uuid, msg_id: Uuid, epoch: u32) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(36);
+fn room_aad(room_id: Uuid, msg_id: Uuid, epoch: u32, anonymous: bool) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(37);
     aad.extend_from_slice(room_id.as_bytes());
     aad.extend_from_slice(msg_id.as_bytes());
     aad.extend_from_slice(&epoch.to_be_bytes());
+    aad.push(u8::from(anonymous));
     aad
 }
 
@@ -368,13 +377,14 @@ pub fn seal_global_message(
     plaintext: &str,
     timestamp: DateTime<Utc>,
     reply_to: Option<Uuid>,
+    anonymous: bool,
 ) -> Result<Packet> {
     let pairwise = derive_pairwise_key(
         &local.x25519_secret(),
         &local.x25519_public_bytes(),
         &recipient.x25519_public,
     )?;
-    let aad = global_aad(msg_id, local.installation_id, recipient.installation_id);
+    let aad = global_aad(msg_id, local.installation_id, recipient.installation_id, anonymous);
     let (ciphertext_b64, nonce) = aead_encrypt(&pairwise, plaintext.as_bytes(), &aad)?;
     let signature = sign_room_message(
         &local.signing_key,
@@ -386,17 +396,23 @@ pub fn seal_global_message(
         &nonce,
         &ciphertext_b64,
     );
+    let sender_name = if anonymous {
+        ANONYMOUS_DISPLAY_NAME.to_string()
+    } else {
+        local.username.clone()
+    };
     Ok(Packet::RoomMessage {
         room_id: GLOBAL_ROOM_ID,
         msg_id,
         sender_id: local.installation_id,
-        sender_name: local.username.clone(),
+        sender_name,
         key_epoch: 1,
         timestamp,
         reply_to,
         ciphertext_b64,
         nonce,
         signature,
+        anonymous,
     })
 }
 
@@ -412,6 +428,7 @@ pub fn open_global_message(
     ciphertext_b64: &str,
     nonce: &[u8; 12],
     signature: &[u8],
+    anonymous: bool,
 ) -> Result<String> {
     if sender.installation_id != sender_id {
         bail!("sender ID mismatch on global message");
@@ -433,17 +450,23 @@ pub fn open_global_message(
         &local.x25519_public_bytes(),
         &sender.x25519_public,
     )?;
-    let aad = global_aad(msg_id, sender.installation_id, local.installation_id);
+    let aad = global_aad(msg_id, sender.installation_id, local.installation_id, anonymous);
     let pt = aead_decrypt(&pairwise, ciphertext_b64, nonce, &aad)?;
     String::from_utf8(pt).context("invalid UTF-8 in global message")
 }
 
-fn global_aad(msg_id: Uuid, sender_id: Uuid, recipient_id: Uuid) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(64);
+fn global_aad(
+    msg_id: Uuid,
+    sender_id: Uuid,
+    recipient_id: Uuid,
+    anonymous: bool,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(65);
     aad.extend_from_slice(GLOBAL_ROOM_ID.as_bytes());
     aad.extend_from_slice(msg_id.as_bytes());
     aad.extend_from_slice(sender_id.as_bytes());
     aad.extend_from_slice(recipient_id.as_bytes());
+    aad.push(u8::from(anonymous));
     aad
 }
 
@@ -466,22 +489,27 @@ mod tests {
             "Hello global LAN chat!",
             now,
             None,
+            false,
         )
         .unwrap();
 
         let Packet::RoomMessage {
             room_id,
             sender_id,
+            sender_name,
             key_epoch,
             ciphertext_b64,
             nonce,
             signature,
+            anonymous,
             ..
         } = pkt
         else {
             panic!("expected RoomMessage");
         };
         assert_eq!(room_id, GLOBAL_ROOM_ID);
+        assert_eq!(sender_name, "Alice");
+        assert!(!anonymous);
 
         let opened = open_global_message(
             &bob,
@@ -493,6 +521,7 @@ mod tests {
             &ciphertext_b64,
             &nonce,
             &signature,
+            anonymous,
         )
         .unwrap();
         assert_eq!(opened, "Hello global LAN chat!");
@@ -508,6 +537,145 @@ mod tests {
             &ciphertext_b64,
             &nonce,
             &signature,
+            anonymous,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn anonymous_global_message_hides_name_and_binds_flag() {
+        let alice = LocalIdentity::generate("Alice".into(), "host-a".into());
+        let bob = LocalIdentity::generate("Bob".into(), "host-b".into());
+        let msg_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let pkt = seal_global_message(
+            &alice,
+            &bob.to_public(),
+            msg_id,
+            "anonymous hello",
+            now,
+            None,
+            true,
+        )
+        .unwrap();
+
+        let Packet::RoomMessage {
+            sender_id,
+            sender_name,
+            key_epoch,
+            ciphertext_b64,
+            nonce,
+            signature,
+            anonymous,
+            ..
+        } = pkt
+        else {
+            panic!("expected RoomMessage");
+        };
+        assert_eq!(sender_name, ANONYMOUS_DISPLAY_NAME);
+        assert!(anonymous);
+
+        assert_eq!(
+            open_global_message(
+                &bob,
+                &alice.to_public(),
+                msg_id,
+                sender_id,
+                key_epoch,
+                now,
+                &ciphertext_b64,
+                &nonce,
+                &signature,
+                anonymous,
+            )
+            .unwrap(),
+            "anonymous hello"
+        );
+        // Stripping the anonymous flag must fail AEAD verification.
+        assert!(open_global_message(
+            &bob,
+            &alice.to_public(),
+            msg_id,
+            sender_id,
+            key_epoch,
+            now,
+            &ciphertext_b64,
+            &nonce,
+            &signature,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn anonymous_room_message_hides_sender_and_binds_flag() {
+        let host = LocalIdentity::generate("Host".into(), "h".into());
+        let bob = LocalIdentity::generate("Bob".into(), "b".into());
+        let mut mgr = RoomManager::new();
+        let room = mgr
+            .create_hosted_room(&host, "linux".into(), "Linux chat".into(), false, None)
+            .unwrap();
+        let room_state = mgr.get_room(room.room_id).unwrap().clone();
+
+        let msg_id = Uuid::new_v4();
+        let now = Utc::now();
+        let pkt = seal_room_message(
+            &bob,
+            &room_state,
+            msg_id,
+            "anonymous room note",
+            now,
+            None,
+            true,
+        )
+        .unwrap();
+        let Packet::RoomMessage {
+            msg_id: mid,
+            sender_id,
+            sender_name,
+            key_epoch,
+            timestamp,
+            ciphertext_b64,
+            nonce,
+            signature,
+            anonymous,
+            ..
+        } = pkt
+        else {
+            panic!("expected RoomMessage");
+        };
+        assert_eq!(sender_name, ANONYMOUS_DISPLAY_NAME);
+        assert!(anonymous);
+
+        assert_eq!(
+            open_room_message(
+                &room_state,
+                Some(&bob.to_public()),
+                mid,
+                sender_id,
+                key_epoch,
+                timestamp,
+                &ciphertext_b64,
+                &nonce,
+                &signature,
+                anonymous,
+            )
+            .unwrap(),
+            "anonymous room note"
+        );
+        // Stripping the anonymous flag must fail AEAD verification.
+        assert!(open_room_message(
+            &room_state,
+            Some(&bob.to_public()),
+            mid,
+            sender_id,
+            key_epoch,
+            timestamp,
+            &ciphertext_b64,
+            &nonce,
+            &signature,
+            false,
         )
         .is_err());
     }
