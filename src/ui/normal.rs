@@ -96,6 +96,13 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
+            format!(" v{} ", env!("CARGO_PKG_VERSION")),
+            Style::default()
+                .bg(Color::Rgb(20, 40, 52))
+                .fg(Color::Rgb(45, 212, 191))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
             format!("  @{}  ", state.identity.username),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
