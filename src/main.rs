@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use offcord::app::{run_cli_drop, run_tui};
-use offcord::config::{default_data_dir, sanitize_username, AppConfig, APP_VERSION};
+use offcord::config::{default_config_path, default_data_dir, sanitize_username, AppConfig, APP_VERSION};
 use offcord::phoenix::PhoenixTheme;
 use offcord::updater::{check_and_update, UpdateOutcome};
 
@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let mut cfg = AppConfig::load_or_default(cli.config.as_deref())?;
+    let username_explicit = cli.username.is_some();
     if let Some(u) = cli.username {
         cfg.profile.username = sanitize_username(&u);
     }
@@ -114,6 +115,7 @@ async fn main() -> Result<()> {
     }
     cfg.validate()?;
 
+    let has_custom_data_dir = cli.data_dir.is_some();
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     std::fs::create_dir_all(&data_dir)?;
 
@@ -164,12 +166,19 @@ async fn main() -> Result<()> {
             Ok(())
         }
         None => {
+            let config_save_path = if cli.config.is_some() || !has_custom_data_dir {
+                Some(cli.config.clone().unwrap_or_else(default_config_path))
+            } else {
+                None
+            };
             run_tui(
                 cfg,
                 &data_dir,
                 cli.passphrase.as_deref(),
                 cli.phoenix,
                 phoenix_theme,
+                username_explicit,
+                config_save_path.as_deref(),
             )
             .await
         }

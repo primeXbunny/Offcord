@@ -28,20 +28,64 @@ use crate::rooms::{
 };
 use crate::storage::{Storage, StoredMessage};
 use crate::transfer::TransferState;
-use crate::ui::{play_splash, render_app, SplashExit, TerminalGuard};
+use crate::ui::{
+    play_splash, prompt_first_run_username, render_app, OnboardingExit, SplashExit, TerminalGuard,
+};
 use crate::updater::{check_and_update, UpdateOutcome};
 
 pub async fn run_tui(
-    config: AppConfig,
+    mut config: AppConfig,
     data_dir: &Path,
     passphrase: Option<&str>,
     start_phoenix: bool,
     phoenix_theme: Option<PhoenixTheme>,
+    username_explicit: bool,
+    config_save_path: Option<&Path>,
 ) -> Result<()> {
     let db_path = data_dir.join("offcord.db");
     let storage = Storage::open(&db_path, config.storage.encrypt_at_rest, passphrase)?;
     if config.storage.retention_days > 0 {
         let _ = storage.apply_retention(config.storage.retention_days);
+    }
+
+    let is_first_run = storage.load_identity()?.is_none();
+    let mut start_phoenix = start_phoenix;
+    let mut guard = TerminalGuard::enter()?;
+
+    // Play animated boot splash in normal mode only; --phoenix stays instant & brand-free.
+    if !start_phoenix {
+        match play_splash(&mut guard, &config.profile.username).await? {
+            SplashExit::Continue => {}
+            SplashExit::EnterPhoenix => {
+                start_phoenix = true;
+            }
+            SplashExit::Quit => {
+                drop(guard);
+                return Ok(());
+            }
+        }
+    }
+
+    // First-time setup popup: prompt new users for their display username before creating
+    // their identity and announcing on the LAN.
+    if is_first_run && !username_explicit && !start_phoenix {
+        match prompt_first_run_username(&mut guard, &config.profile.username).await? {
+            OnboardingExit::Confirmed(chosen) => {
+                config.profile.username = chosen;
+                if let Some(cfg_path) = config_save_path {
+                    if let Err(e) = config.save(cfg_path) {
+                        warn!(error = %e, path = %cfg_path.display(), "failed to persist chosen username to config");
+                    }
+                }
+            }
+            OnboardingExit::EnterPhoenix => {
+                start_phoenix = true;
+            }
+            OnboardingExit::Quit => {
+                drop(guard);
+                return Ok(());
+            }
+        }
     }
 
     let identity = storage.load_or_create_identity(
@@ -121,25 +165,6 @@ pub async fn run_tui(
         }
     }
 
-    let mut guard = TerminalGuard::enter()?;
-    // Play animated boot splash in normal mode only; --phoenix stays instant & brand-free.
-    if !start_phoenix {
-        match play_splash(&mut guard, &state.identity.username).await? {
-            SplashExit::Continue => {}
-            SplashExit::EnterPhoenix => {
-                state.phoenix.enter(phoenix_theme);
-                state.notifications.set_silent(true);
-            }
-            SplashExit::Quit => {
-                if let Some(h) = discovery_handle {
-                    h.shutdown();
-                }
-                cancel.cancel();
-                drop(guard);
-                return Ok(());
-            }
-        }
-    }
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_metrics_refresh = Instant::now();
