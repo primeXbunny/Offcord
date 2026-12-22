@@ -910,8 +910,8 @@ fn spawn_discovery_service(
     (handle, mdns_ok, udp_ok)
 }
 
-const AUTO_DIAL_COOLDOWN: Duration = Duration::from_secs(10);
-const AUTO_DIAL_TIE_WAIT: Duration = Duration::from_secs(3);
+const AUTO_DIAL_COOLDOWN: Duration = Duration::from_secs(5);
+const AUTO_DIAL_TIE_WAIT: Duration = Duration::from_secs(2);
 
 /// Automatically dials discovered LAN peers so they join `#global` immediately with no request.
 /// The smaller-UUID peer dials right away; if still not connected after `AUTO_DIAL_TIE_WAIT`,

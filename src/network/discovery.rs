@@ -168,9 +168,9 @@ fn spawn_mdns(
                         continue;
                     }
 
-                    // Deduplicate rapid repeated announcements.
+                    // Deduplicate rapid repeated announcements (refresh every 5s).
                     if let Some(prev) = last_emitted.get(&installation_id) {
-                        if prev.elapsed() < Duration::from_secs(10) {
+                        if prev.elapsed() < Duration::from_secs(5) {
                             continue;
                         }
                     }
@@ -275,7 +275,7 @@ fn spawn_udp_discovery(
                         }
 
                         if let Some(prev) = last_emitted.get(&beacon.installation_id) {
-                            if prev.elapsed() < Duration::from_secs(10) {
+                            if prev.elapsed() < Duration::from_secs(5) {
                                 continue;
                             }
                         }
@@ -296,8 +296,8 @@ fn spawn_udp_discovery(
             }
         });
 
-        // Broadcaster loop (fires immediately, then every 8 seconds).
-        let mut ticker = tokio::time::interval(Duration::from_secs(8));
+        // Broadcaster loop (fires immediately, then every 5 seconds to discover new members quickly).
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
