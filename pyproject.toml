@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "offcord"
+dynamic = ["version"]
+description = "NO INTERNET. NO CLOUD. JUST CONNECTION. Offline-first peer-to-peer LAN terminal communication."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Offcord Contributors" }]
+keywords = ["lan", "p2p", "offline", "tui", "messaging"]
+requires-python = ">=3.8"
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications :: Chat",
+]
+
+[project.urls]
+Homepage = "https://github.com/primeXbunny/Offcord"
+Repository = "https://github.com/primeXbunny/Offcord"
+Issues = "https://github.com/primeXbunny/Offcord/issues"
+
+[tool.maturin]
+bindings = "bin"
+strip = true
+compatibility = "pypi"
