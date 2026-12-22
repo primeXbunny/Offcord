@@ -61,6 +61,7 @@ pub struct ActiveTransfer {
     pub state: TransferState,
     pub started_at: Instant,
     pub speed_bps: f64,
+    pub zero_chunk_sent: bool,
 }
 
 impl ActiveTransfer {
@@ -136,6 +137,18 @@ impl TransferManager {
         peer_name: String,
         source_path: &Path,
     ) -> Result<ActiveTransfer> {
+        self.prepare_outgoing_with_sha(peer_id, peer_name, source_path, None)
+    }
+
+    /// Prepare an outgoing offer. Pass a precomputed SHA-256 when offering the same
+    /// file to multiple peers so the file is only hashed once.
+    pub fn prepare_outgoing_with_sha(
+        &mut self,
+        peer_id: Uuid,
+        peer_name: String,
+        source_path: &Path,
+        digest: Option<String>,
+    ) -> Result<ActiveTransfer> {
         let meta = fs::metadata(source_path)
             .with_context(|| format!("cannot read file {}", source_path.display()))?;
         if !meta.is_file() {
@@ -153,7 +166,10 @@ impl TransferManager {
             .and_then(|s| s.to_str())
             .context("invalid filename")?;
         let safe_name = sanitize_filename(raw_name)?;
-        let sha256 = compute_file_sha256(source_path)?;
+        let sha256 = match digest {
+            Some(d) => d,
+            None => compute_file_sha256(source_path)?,
+        };
 
         let transfer = ActiveTransfer {
             transfer_id: Uuid::new_v4(),
@@ -170,6 +186,7 @@ impl TransferManager {
             state: TransferState::Offered,
             started_at: Instant::now(),
             speed_bps: 0.0,
+            zero_chunk_sent: false,
         };
         self.transfers.insert(transfer.transfer_id, transfer.clone());
         Ok(transfer)
@@ -223,6 +240,7 @@ impl TransferManager {
             state: TransferState::WaitingApproval,
             started_at: Instant::now(),
             speed_bps: 0.0,
+            zero_chunk_sent: false,
         };
         self.transfers.insert(transfer_id, transfer.clone());
         Ok(transfer)
@@ -235,6 +253,14 @@ impl TransferManager {
             .get_mut(&transfer_id)
             .context("unknown outgoing transfer")?;
         if t.state != TransferState::Active {
+            return Ok(None);
+        }
+        // Empty files still need one (empty) chunk so the receiver can finalize/verify.
+        if t.file_size == 0 {
+            if offset == 0 && !t.zero_chunk_sent {
+                t.zero_chunk_sent = true;
+                return Ok(Some((0, String::new())));
+            }
             return Ok(None);
         }
         if offset >= t.file_size {
@@ -269,6 +295,10 @@ impl TransferManager {
         if t.state != TransferState::Active {
             bail!("transfer is not active");
         }
+        let expected_offset = t.bytes_transferred;
+        if offset != expected_offset {
+            bail!("unexpected chunk offset {offset} (expected {expected_offset})");
+        }
         let bytes = B64.decode(data_b64).context("invalid base64 file chunk")?;
         if offset + bytes.len() as u64 > t.file_size {
             bail!("received chunk exceeds declared file size");
@@ -276,12 +306,13 @@ impl TransferManager {
         let part = t
             .part_path
             .as_ref()
-            .context("missing partial destination path")?;
+            .context("missing partial destination path")?
+            .clone();
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
             .read(true)
-            .open(part)?;
+            .open(&part)?;
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(&bytes)?;
         f.flush()?;
@@ -290,45 +321,78 @@ impl TransferManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(part, fs::Permissions::from_mode(0o644));
+            let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o644));
         }
 
         let new_offset = offset + bytes.len() as u64;
-        if new_offset > t.bytes_transferred {
-            t.bytes_transferred = new_offset;
-        }
+        t.bytes_transferred = new_offset;
         let elapsed = t.started_at.elapsed().as_secs_f64().max(0.05);
         t.speed_bps = t.bytes_transferred as f64 / elapsed;
 
         if t.bytes_transferred >= t.file_size {
-            let actual = compute_file_sha256(part)?;
-            if actual != t.sha256 {
-                t.state = TransferState::Failed;
-                let _ = fs::remove_file(part);
-                bail!(
-                    "SHA-256 verification failed! expected {}, got {}",
-                    t.sha256,
-                    actual
-                );
-            }
-            // Atomic move into unique non-overwriting destination.
-            let dest = if t.final_path.exists() {
-                safe_unique_destination(&self.download_dir, &t.file_name)?
-            } else {
-                t.final_path.clone()
-            };
-            fs::rename(part, &dest)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
-            }
-            t.final_path = dest;
-            t.state = TransferState::Completed;
+            let actual = Self::finalize_transfer(
+                t,
+                &part,
+                &self.download_dir,
+            )?;
             Ok((new_offset, Some(actual)))
         } else {
             Ok((new_offset, None))
         }
+    }
+
+    /// If an incoming transfer already has all bytes on disk (e.g. a fully resumed
+    /// partial file), verify and move it into place. Returns `Ok(None)` if incomplete.
+    pub fn finalize_if_complete(&mut self, transfer_id: Uuid) -> Result<Option<String>> {
+        let t = self
+            .transfers
+            .get_mut(&transfer_id)
+            .context("unknown incoming transfer")?;
+        if t.direction != TransferDirection::Receive || t.state != TransferState::Active {
+            return Ok(None);
+        }
+        if t.bytes_transferred < t.file_size {
+            return Ok(None);
+        }
+        let part = t
+            .part_path
+            .as_ref()
+            .context("missing partial destination path")?
+            .clone();
+        let sha = Self::finalize_transfer(t, &part, &self.download_dir)?;
+        Ok(Some(sha))
+    }
+
+    fn finalize_transfer(
+        t: &mut ActiveTransfer,
+        part: &Path,
+        download_dir: &Path,
+    ) -> Result<String> {
+        let actual = compute_file_sha256(part)?;
+        if actual != t.sha256 {
+            t.state = TransferState::Failed;
+            let _ = fs::remove_file(part);
+            bail!(
+                "SHA-256 verification failed! expected {}, got {}",
+                t.sha256,
+                actual
+            );
+        }
+        // Atomic move into unique non-overwriting destination.
+        let dest = if t.final_path.exists() {
+            safe_unique_destination(download_dir, &t.file_name)?
+        } else {
+            t.final_path.clone()
+        };
+        fs::rename(part, &dest)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
+        }
+        t.final_path = dest;
+        t.state = TransferState::Completed;
+        Ok(actual)
     }
 
     pub fn cancel(&mut self, transfer_id: Uuid) -> Option<ActiveTransfer> {
@@ -477,5 +541,82 @@ mod tests {
         // New file saved safely as report (1).bin with identical bytes.
         let recv_path = receiver.get(offer.transfer_id).unwrap().final_path.clone();
         assert_eq!(fs::read(recv_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn empty_file_upload_completes_with_verified_sha() {
+        let src_dir = tempdir().unwrap();
+        let dst_dir = tempdir().unwrap();
+        let src_file = src_dir.path().join("empty.txt");
+        fs::write(&src_file, b"").unwrap();
+
+        let mut sender = TransferManager::new(src_dir.path().to_path_buf(), 1024, 32 * 1024);
+        let mut receiver = TransferManager::new(dst_dir.path().to_path_buf(), 1024, 32 * 1024);
+        let peer_id = Uuid::new_v4();
+        let offer = sender
+            .prepare_outgoing(peer_id, "Bob".into(), &src_file)
+            .unwrap();
+        sender.get_mut(offer.transfer_id).unwrap().state = TransferState::Active;
+        receiver
+            .register_incoming_offer(
+                offer.transfer_id,
+                peer_id,
+                "Alice".into(),
+                &offer.file_name,
+                offer.file_size,
+                offer.sha256.clone(),
+                offer.chunk_size,
+            )
+            .unwrap();
+        receiver.get_mut(offer.transfer_id).unwrap().state = TransferState::Active;
+
+        let (off, chunk_b64) = sender
+            .read_next_chunk(offer.transfer_id, 0)
+            .unwrap()
+            .expect("empty file should emit one empty chunk");
+        assert_eq!(off, 0);
+        assert!(chunk_b64.is_empty());
+        assert!(sender.read_next_chunk(offer.transfer_id, 0).unwrap().is_none());
+
+        let (next, sha) = receiver
+            .write_received_chunk(offer.transfer_id, off, &chunk_b64)
+            .unwrap();
+        assert_eq!(next, 0);
+        assert_eq!(sha.as_deref(), Some(offer.sha256.as_str()));
+        assert_eq!(
+            fs::read(receiver.get(offer.transfer_id).unwrap().final_path.clone()).unwrap(),
+            b""
+        );
+    }
+
+    #[test]
+    fn unexpected_chunk_offset_is_rejected() {
+        let dst_dir = tempdir().unwrap();
+        let mut receiver = TransferManager::new(dst_dir.path().to_path_buf(), 1024, 16);
+        let tid = Uuid::new_v4();
+        let payload = b"0123456789abcdef0123456789abcdef";
+        receiver
+            .register_incoming_offer(
+                tid,
+                Uuid::new_v4(),
+                "Alice".into(),
+                "gap.bin",
+                payload.len() as u64,
+                compute_file_sha256(&write_temp_file(dst_dir.path(), payload)).unwrap(),
+                16,
+            )
+            .unwrap();
+        receiver.get_mut(tid).unwrap().state = TransferState::Active;
+        // Skip the first chunk — receiver must reject the gap instead of creating a sparse file.
+        let err = receiver
+            .write_received_chunk(tid, 16, &B64.encode(&payload[16..]))
+            .unwrap_err();
+        assert!(err.to_string().contains("unexpected chunk offset"));
+    }
+
+    fn write_temp_file(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let path = dir.join("expected.bin");
+        fs::write(&path, bytes).unwrap();
+        path
     }
 }

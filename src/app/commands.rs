@@ -1,5 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -16,7 +16,7 @@ use crate::protocol::Packet;
 use crate::rooms::{seal_global_message, seal_room_message, RoomStateBackend, GLOBAL_ROOM_ID, GLOBAL_ROOM_NAME};
 use crate::security::{validate_room_name, validate_text_message};
 use crate::storage::StoredMessage;
-use crate::transfer::TransferState;
+use crate::transfer::{TransferDirection, TransferState};
 
 /// Parse a user-supplied target (`192.168.1.50` or `192.168.1.50:45454` or `[::1]:45454`).
 pub fn parse_connect_addr(raw: &str, default_port: u16) -> Result<SocketAddr> {
@@ -750,75 +750,176 @@ async fn handle_slash_command(
             );
         }
         "/file" => {
-            let path_str = if rest.is_empty() {
+            let raw_path = if rest.is_empty() {
                 arg1.to_string()
             } else {
                 format!("{arg1} {rest}")
             };
-            if path_str.is_empty() {
+            if raw_path.trim().is_empty() {
                 state.push_notice("ERR", "Usage: /file <PATH>");
                 return Ok(());
             }
-            let SelectedConversation::DirectPeer(peer_id) = state.selected.clone() else {
-                state.push_notice("ERR", "Select a direct peer conversation before running /file.");
-                return Ok(());
+            let path = expand_user_path(&raw_path);
+            let my_id = state.identity.installation_id;
+            let targets: Vec<(Uuid, String)> = match state.selected.clone() {
+                SelectedConversation::DirectPeer(peer_id) => match state.peers.get(&peer_id) {
+                    Some(peer) if peer.online => vec![(peer_id, peer.identity.username.clone())],
+                    Some(_) => {
+                        state.push_notice(
+                            "ERR",
+                            "Peer is offline. File offers require an active LAN connection.",
+                        );
+                        return Ok(());
+                    }
+                    None => return Ok(()),
+                },
+                SelectedConversation::Room(room_id) => {
+                    let member_ids: Option<Vec<Uuid>> = if room_id == GLOBAL_ROOM_ID {
+                        None
+                    } else {
+                        state.rooms.get_room(room_id).map(|r| {
+                            r.members.iter().map(|m| m.peer_id).collect()
+                        })
+                    };
+                    let mut out: Vec<(Uuid, String)> = state
+                        .peers
+                        .iter()
+                        .filter(|(pid, peer)| {
+                            **pid != my_id
+                                && peer.online
+                                && peer.trust != PeerTrust::Blocked
+                                && member_ids
+                                    .as_ref()
+                                    .map(|ids| ids.contains(*pid))
+                                    .unwrap_or(true)
+                        })
+                        .map(|(pid, peer)| (*pid, peer.identity.username.clone()))
+                        .collect();
+                    out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+                    out
+                }
+                SelectedConversation::SystemLog => {
+                    state.push_notice("ERR", "Select a peer or channel before running /file.");
+                    return Ok(());
+                }
             };
-            let Some(peer) = state.peers.get(&peer_id).cloned() else {
-                return Ok(());
-            };
-            if !peer.online {
-                state.push_notice("ERR", "Peer is offline. File offers require an active LAN connection.");
+            if targets.is_empty() {
+                state.push_notice("ERR", "No online peers available to receive the file.");
                 return Ok(());
             }
-            match state.transfers.prepare_outgoing(
-                peer_id,
-                peer.identity.username.clone(),
-                Path::new(path_str.trim()),
-            ) {
-                Ok(t) => {
-                    let _ = state.storage.save_transfer(&t.to_stored());
-                    let pkt = Packet::FileOffer {
-                        transfer_id: t.transfer_id,
-                        file_name: t.file_name.clone(),
-                        file_size: t.file_size,
-                        sha256: t.sha256.clone(),
-                        chunk_size: t.chunk_size,
-                        resume_supported: true,
-                    };
-                    let _ = net_cmd
-                        .send(NetworkCommand::SendPacket {
-                            peer_id,
-                            packet: pkt,
-                        })
-                        .await;
-                    state.status_hint = format!(
-                        "Offered {} ({}) to @{} — waiting for approval",
-                        t.file_name,
-                        format_bytes(t.file_size),
-                        peer.identity.username
-                    );
+
+            // Validate the source before hashing so bad paths produce clear errors.
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => {
+                    state.push_notice("ERR", format!("File offer failed: {} is not a regular file", path.display()));
+                    return Ok(());
                 }
-                Err(e) => state.push_notice("ERR", format!("File offer failed: {e}")),
+                Err(e) => {
+                    state.push_notice("ERR", format!("File offer failed: cannot read {}: {e}", path.display()));
+                    return Ok(());
+                }
+            }
+            // Hash the source file once even when offering to multiple peers.
+            let digest = match crate::transfer::compute_file_sha256(&path) {
+                Ok(d) => d,
+                Err(e) => {
+                    state.push_notice("ERR", format!("File offer failed: {e}"));
+                    return Ok(());
+                }
+            };
+            let mut offered = 0usize;
+            let mut last_name = String::new();
+            let mut last_size = 0u64;
+            for (peer_id, peer_name) in targets {
+                let t = match state.transfers.prepare_outgoing_with_sha(
+                    peer_id,
+                    peer_name,
+                    &path,
+                    Some(digest.clone()),
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        state.push_notice("ERR", format!("File offer failed: {e}"));
+                        break;
+                    }
+                };
+                let _ = state.storage.save_transfer(&t.to_stored());
+                let pkt = Packet::FileOffer {
+                    transfer_id: t.transfer_id,
+                    file_name: t.file_name.clone(),
+                    file_size: t.file_size,
+                    sha256: t.sha256.clone(),
+                    chunk_size: t.chunk_size,
+                    resume_supported: true,
+                };
+                let _ = net_cmd
+                    .send(NetworkCommand::SendPacket {
+                        peer_id,
+                        packet: pkt,
+                    })
+                    .await;
+                last_name = t.file_name.clone();
+                last_size = t.file_size;
+                offered += 1;
+            }
+            if offered == 1 {
+                state.status_hint = format!(
+                    "Offered {last_name} ({}) — waiting for approval",
+                    format_bytes(last_size)
+                );
+            } else if offered > 1 {
+                state.status_hint = format!(
+                    "Offered {last_name} ({}) to {offered} peers — waiting for approval",
+                    format_bytes(last_size)
+                );
             }
         }
         "/accept" => {
             if let Some(tid) = find_transfer_id(state, arg1) {
-                if let Some(t) = state.transfers.get_mut(tid) {
-                    t.state = TransferState::Active;
-                    let resume_offset = t.bytes_transferred;
-                    let peer_id = t.peer_id;
-                    let _ = state.storage.save_transfer(&t.to_stored());
-                    let _ = net_cmd
-                        .send(NetworkCommand::SendPacket {
-                            peer_id,
-                            packet: Packet::FileAccept {
-                                transfer_id: tid,
-                                resume_offset,
-                            },
-                        })
-                        .await;
-                    state.status_hint = format!("Accepted file transfer {}", &tid.to_string()[..6]);
+                let Some(t) = state.transfers.get_mut(tid) else {
+                    return Ok(());
+                };
+                t.state = TransferState::Active;
+                let resume_offset = t.bytes_transferred;
+                let peer_id = t.peer_id;
+                let direction = t.direction;
+                let _ = state.storage.save_transfer(&t.to_stored());
+                let _ = net_cmd
+                    .send(NetworkCommand::SendPacket {
+                        peer_id,
+                        packet: Packet::FileAccept {
+                            transfer_id: tid,
+                            resume_offset,
+                        },
+                    })
+                    .await;
+                // A fully resumed partial file needs no chunks — finalize and verify it now.
+                if direction == TransferDirection::Receive {
+                    if let Ok(Some(sha)) = state.transfers.finalize_if_complete(tid) {
+                        if let Some(t) = state.transfers.get(tid) {
+                            let _ = state.storage.save_transfer(&t.to_stored());
+                            state.push_notice(
+                                "OK",
+                                format!(
+                                    "Drop complete & SHA-256 verified: {} (saved to {})",
+                                    t.file_name,
+                                    t.final_path.display()
+                                ),
+                            );
+                        }
+                        let _ = net_cmd
+                            .send(NetworkCommand::SendPacket {
+                                peer_id,
+                                packet: Packet::FileComplete {
+                                    transfer_id: tid,
+                                    verified_sha256: sha,
+                                },
+                            })
+                            .await;
+                    }
                 }
+                state.status_hint = format!("Accepted file transfer {}", &tid.to_string()[..6]);
             } else {
                 state.push_notice("ERR", "Usage: /accept <TRANSFER_ID_PREFIX>");
             }
@@ -861,22 +962,31 @@ async fn handle_slash_command(
         }
         "/resume" => {
             if let Some(tid) = find_transfer_id(state, arg1) {
-                if let Some(t) = state.transfers.get_mut(tid) {
-                    t.state = TransferState::Active;
-                    let offset = t.bytes_transferred;
-                    let peer_id = t.peer_id;
-                    let _ = state.storage.save_transfer(&t.to_stored());
-                    let _ = net_cmd
-                        .send(NetworkCommand::SendPacket {
-                            peer_id,
-                            packet: Packet::FileResume {
-                                transfer_id: tid,
-                                offset,
-                            },
-                        })
-                        .await;
-                    state.status_hint = format!("Resumed transfer {}", &tid.to_string()[..6]);
+                let Some(t) = state.transfers.get_mut(tid) else {
+                    return Ok(());
+                };
+                t.state = TransferState::Active;
+                let offset = t.bytes_transferred;
+                let peer_id = t.peer_id;
+                let direction = t.direction;
+                let _ = state.storage.save_transfer(&t.to_stored());
+                let _ = net_cmd
+                    .send(NetworkCommand::SendPacket {
+                        peer_id,
+                        packet: Packet::FileResume {
+                            transfer_id: tid,
+                            offset,
+                        },
+                    })
+                    .await;
+                // If we are the sender, restart chunk delivery from `offset`.
+                if direction == TransferDirection::Send {
+                    crate::app::runtime::send_next_file_chunk(
+                        state, tid, peer_id, offset, net_cmd,
+                    )
+                    .await;
                 }
+                state.status_hint = format!("Resumed transfer {}", &tid.to_string()[..6]);
             }
         }
         "/cancel" => {
@@ -1147,4 +1257,58 @@ fn find_transfer_id(state: &AppState, prefix: &str) -> Option<Uuid> {
         .into_iter()
         .find(|t| t.transfer_id.to_string().starts_with(&needle))
         .map(|t| t.transfer_id)
+}
+
+/// Resolve a user-supplied upload path: strip matching quotes and expand `~` / `~/...`.
+fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let unquoted = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if unquoted == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = unquoted.strip_prefix("~/") {
+        if let Some(home) = home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(unquoted)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_path_strips_quotes_and_expands_home() {
+        let home = home_dir().expect("HOME should be available");
+        assert_eq!(expand_user_path("~"), home);
+        assert_eq!(expand_user_path("~/Downloads/file.txt"), home.join("Downloads/file.txt"));
+        assert_eq!(
+            expand_user_path("\"/tmp/my file.bin\""),
+            PathBuf::from("/tmp/my file.bin")
+        );
+        assert_eq!(
+            expand_user_path("'/tmp/my file.bin'"),
+            PathBuf::from("/tmp/my file.bin")
+        );
+        assert_eq!(
+            expand_user_path("  relative/path.txt  "),
+            PathBuf::from("relative/path.txt")
+        );
+    }
 }

@@ -1876,15 +1876,41 @@ async fn handle_packet(
                 Ok(t) => {
                     let _ = state.storage.save_transfer(&t.to_stored());
                     if state.config.transfer.auto_accept {
-                        if let Some(tr) = state.transfers.get_mut(transfer_id) {
+                        let resume_offset = if let Some(tr) = state.transfers.get_mut(transfer_id) {
                             tr.state = TransferState::Active;
                             let resume_offset = tr.bytes_transferred;
+                            let _ = state.storage.save_transfer(&tr.to_stored());
+                            resume_offset
+                        } else {
+                            0
+                        };
+                        let _ = net_cmd
+                            .send(NetworkCommand::SendPacket {
+                                peer_id: from,
+                                packet: Packet::FileAccept {
+                                    transfer_id,
+                                    resume_offset,
+                                },
+                            })
+                            .await;
+                        if let Ok(Some(sha)) = state.transfers.finalize_if_complete(transfer_id) {
+                            if let Some(tr) = state.transfers.get(transfer_id) {
+                                let _ = state.storage.save_transfer(&tr.to_stored());
+                                state.push_notice(
+                                    "OK",
+                                    format!(
+                                        "Drop complete & SHA-256 verified: {} (saved to {})",
+                                        tr.file_name,
+                                        tr.final_path.display()
+                                    ),
+                                );
+                            }
                             let _ = net_cmd
                                 .send(NetworkCommand::SendPacket {
                                     peer_id: from,
-                                    packet: Packet::FileAccept {
+                                    packet: Packet::FileComplete {
                                         transfer_id,
-                                        resume_offset,
+                                        verified_sha256: sha,
                                     },
                                 })
                                 .await;
@@ -1917,12 +1943,17 @@ async fn handle_packet(
             transfer_id,
             resume_offset,
         } => {
-            if let Some(t) = state.transfers.get_mut(transfer_id) {
+            let is_sender = if let Some(t) = state.transfers.get_mut(transfer_id) {
                 t.state = TransferState::Active;
                 t.bytes_transferred = resume_offset;
                 let _ = state.storage.save_transfer(&t.to_stored());
+                t.direction == crate::transfer::TransferDirection::Send
+            } else {
+                false
+            };
+            if is_sender {
+                send_next_file_chunk(state, transfer_id, from, resume_offset, net_cmd).await;
             }
-            send_next_file_chunk(state, transfer_id, from, resume_offset, net_cmd).await;
         }
         Packet::FileAck {
             transfer_id,
@@ -1962,6 +1993,9 @@ async fn handle_packet(
                         .await;
                 }
                 Ok((next_offset, None)) => {
+                    if let Some(t) = state.transfers.get(transfer_id) {
+                        let _ = state.storage.save_transfer(&t.to_stored());
+                    }
                     let _ = net_cmd
                         .send(NetworkCommand::SendPacket {
                             peer_id: from,
@@ -1996,10 +2030,17 @@ async fn handle_packet(
             transfer_id,
             offset,
         } => {
-            if let Some(t) = state.transfers.get_mut(transfer_id) {
+            let is_sender = if let Some(t) = state.transfers.get_mut(transfer_id) {
                 t.state = TransferState::Active;
+                let _ = state.storage.save_transfer(&t.to_stored());
+                t.direction == crate::transfer::TransferDirection::Send
+            } else {
+                false
+            };
+            // Only the sender streams chunks; the receiver just resumes accepting them.
+            if is_sender {
+                send_next_file_chunk(state, transfer_id, from, offset, net_cmd).await;
             }
-            send_next_file_chunk(state, transfer_id, from, offset, net_cmd).await;
         }
         Packet::FileCancel { transfer_id, reason } => {
             if let Some(t) = state.transfers.cancel(transfer_id) {
@@ -2070,7 +2111,7 @@ async fn handle_packet(
     Ok(())
 }
 
-async fn send_next_file_chunk(
+pub(crate) async fn send_next_file_chunk(
     state: &mut AppState,
     transfer_id: Uuid,
     peer_id: Uuid,
