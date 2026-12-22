@@ -245,9 +245,12 @@ pub async fn run_tui(
                 handle_update_outcome(&mut state, manual, outcome);
             }
             _ = tick.tick() => {
-                if state.phoenix.is_active() && last_metrics_refresh.elapsed() >= Duration::from_secs(1) {
-                    state.phoenix.tick_metrics();
-                    last_metrics_refresh = Instant::now();
+                if state.phoenix.is_active() {
+                    state.phoenix.tick_terminal();
+                    if last_metrics_refresh.elapsed() >= Duration::from_secs(1) {
+                        state.phoenix.tick_metrics();
+                        last_metrics_refresh = Instant::now();
+                    }
                 }
             }
         }
@@ -399,15 +402,13 @@ async fn handle_key_event(
         return Ok(());
     }
 
-    // 2. While Phoenix is active, ignore chat keys; allow F10 to cycle neutral views or Ctrl+C to quit.
+    // 2. While Phoenix is active, treat input as a local decoy terminal (no chat/network commands).
     if state.phoenix.is_active() {
-        match key.code {
-            KeyCode::F(10) => state.phoenix.cycle_theme(),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                state.should_quit = true;
-            }
-            _ => {}
+        if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            state.should_quit = true;
+            return Ok(());
         }
+        let _ = state.phoenix.handle_terminal_key(&key);
         return Ok(());
     }
 
