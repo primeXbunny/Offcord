@@ -76,6 +76,8 @@ pub enum NetworkCommand {
     Disconnect { peer_id: Uuid, reason: String },
     Ping { peer_id: Uuid },
     BlockPeer { peer_id: Uuid, reason: String },
+    /// Update the display name advertised in new handshakes (e.g. after `/rename`).
+    UpdateIdentity { username: String },
 }
 
 struct ActivePeer {
@@ -250,6 +252,9 @@ impl NetworkManager {
                                 });
                                 p.cancel.cancel();
                             }
+                        }
+                        NetworkCommand::UpdateIdentity { username } => {
+                            identity.write().await.username = username;
                         }
                     }
                 }

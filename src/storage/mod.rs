@@ -346,6 +346,14 @@ impl Storage {
         Ok(())
     }
 
+    /// Test-only hook to inject SQLite failures (e.g. triggers) for rollback tests.
+    #[cfg(test)]
+    pub fn exec_for_tests(&self, sql: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(sql)?;
+        Ok(())
+    }
+
     pub fn update_local_profile(&self, id: &LocalIdentity) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();

@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -157,6 +159,10 @@ pub struct AppState {
     pub cmd_menu_selected: usize,
     /// Temporarily hides the `/` autocomplete popup after Esc until input changes.
     pub cmd_menu_dismissed: bool,
+    /// Set after `/rename` so the main loop refreshes live discovery announcements.
+    pub request_identity_refresh: bool,
+    /// Shared guard preventing overlapping `check_and_update` tasks.
+    pub update_in_flight: Arc<AtomicBool>,
     /// Set by `/update` or the status-bar badge to trigger an immediate update check.
     pub request_manual_update: bool,
     /// Latest available version, shown as a clickable badge in the status bar.
@@ -286,6 +292,8 @@ impl AppState {
             pending_room_join: None,
             cmd_menu_selected: 0,
             cmd_menu_dismissed: false,
+            request_identity_refresh: false,
+            update_in_flight: Arc::new(AtomicBool::new(false)),
             request_manual_update: false,
             update_available: None,
             update_popup: None,

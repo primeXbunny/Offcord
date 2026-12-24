@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -41,11 +41,17 @@ pub struct DiscoveryHandle {
     pub mdns_active: bool,
     pub udp_active: bool,
     cancel: CancellationToken,
+    username_tx: watch::Sender<String>,
 }
 
 impl DiscoveryHandle {
     pub fn shutdown(&self) {
         self.cancel.cancel();
+    }
+
+    /// Re-announce our display name live (e.g. after `/rename`) without restarting discovery.
+    pub fn update_username(&self, username: &str) {
+        let _ = self.username_tx.send(username.to_string());
     }
 }
 
@@ -56,6 +62,7 @@ pub fn start_discovery(
     parent_cancel: CancellationToken,
 ) -> DiscoveryHandle {
     let cancel = parent_cancel.child_token();
+    let (username_tx, username_rx) = watch::channel(cfg.username.clone());
     let cfg = Arc::new(cfg);
     let mut mdns_active = false;
     let mut udp_active = false;
@@ -64,7 +71,13 @@ pub fn start_discovery(
         match ServiceDaemon::new() {
             Ok(daemon) => {
                 mdns_active = true;
-                spawn_mdns(daemon, cfg.clone(), tx.clone(), cancel.clone());
+                spawn_mdns(
+                    daemon,
+                    cfg.clone(),
+                    tx.clone(),
+                    cancel.clone(),
+                    username_rx.clone(),
+                );
             }
             Err(e) => {
                 warn!(error = %e, "mDNS unavailable; relying on UDP broadcast fallback / manual IP");
@@ -74,22 +87,18 @@ pub fn start_discovery(
 
     if cfg.enable_udp_fallback {
         udp_active = true;
-        spawn_udp_discovery(cfg, tx, cancel.clone());
+        spawn_udp_discovery(cfg, tx, cancel.clone(), username_rx);
     }
 
     DiscoveryHandle {
         mdns_active,
         udp_active,
         cancel,
+        username_tx,
     }
 }
 
-fn spawn_mdns(
-    daemon: ServiceDaemon,
-    cfg: Arc<DiscoveryConfig>,
-    tx: mpsc::Sender<DiscoveredPeer>,
-    cancel: CancellationToken,
-) {
+fn build_mdns_service_info(cfg: &DiscoveryConfig, username: &str) -> Option<ServiceInfo> {
     let local_ip = preferred_local_ipv4(cfg.interface.as_deref())
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
@@ -105,7 +114,7 @@ fn spawn_mdns(
         ("ver", ver_s.as_str()),
         ("id", id_s.as_str()),
         ("fp", cfg.short_fingerprint.as_str()),
-        ("name", cfg.username.as_str()),
+        ("name", username),
         ("dev", cfg.device_name.as_str()),
         ("port", port_s.as_str()),
     ];
@@ -118,15 +127,53 @@ fn spawn_mdns(
         cfg.tcp_port,
         &properties[..],
     ) {
-        Ok(info) => {
-            if let Err(e) = daemon.register(info) {
-                warn!(error = %e, "failed to register mDNS service");
-            } else {
-                info!(service = MDNS_SERVICE_TYPE, ip = %local_ip, port = cfg.tcp_port, "mDNS registered");
+        Ok(info) => Some(info),
+        Err(e) => {
+            warn!(error = %e, "failed to build mDNS ServiceInfo");
+            None
+        }
+    }
+}
+
+fn spawn_mdns(
+    daemon: ServiceDaemon,
+    cfg: Arc<DiscoveryConfig>,
+    tx: mpsc::Sender<DiscoveredPeer>,
+    cancel: CancellationToken,
+    mut username_rx: watch::Receiver<String>,
+) {
+    if let Some(info) = build_mdns_service_info(&cfg, username_rx.borrow().as_str()) {
+        if let Err(e) = daemon.register(info) {
+            warn!(error = %e, "failed to register mDNS service");
+        } else {
+            info!(service = MDNS_SERVICE_TYPE, port = cfg.tcp_port, "mDNS registered");
+        }
+    }
+
+    // Re-register the same service with updated TXT properties so peers see the new name live.
+    let refresh_daemon = daemon.clone();
+    let refresh_cfg = cfg.clone();
+    let refresh_cancel = cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = refresh_cancel.cancelled() => break,
+                changed = username_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let username = username_rx.borrow().clone();
+                    if let Some(info) = build_mdns_service_info(&refresh_cfg, &username) {
+                        if let Err(e) = refresh_daemon.register(info) {
+                            warn!(error = %e, "failed to re-announce mDNS service after rename");
+                        } else {
+                            info!(username = %username, "mDNS service re-announced");
+                        }
+                    }
+                }
             }
         }
-        Err(e) => warn!(error = %e, "failed to build mDNS ServiceInfo"),
-    }
+    });
 
     let receiver = match daemon.browse(MDNS_SERVICE_TYPE) {
         Ok(rx) => rx,
@@ -225,6 +272,7 @@ fn spawn_udp_discovery(
     cfg: Arc<DiscoveryConfig>,
     tx: mpsc::Sender<DiscoveredPeer>,
     cancel: CancellationToken,
+    mut username_rx: watch::Receiver<String>,
 ) {
     tokio::spawn(async move {
         let socket = match create_reusable_udp_socket(cfg.discovery_port) {
@@ -238,6 +286,7 @@ fn spawn_udp_discovery(
         let recv_sock = sock.clone();
         let recv_cfg = cfg.clone();
         let recv_cancel = cancel.clone();
+        let recv_username_rx = username_rx.clone();
 
         // Receiver task
         let recv_task = tokio::spawn(async move {
@@ -263,7 +312,7 @@ fn spawn_udp_discovery(
                         if !beacon.is_response {
                             let reply = DiscoveryBeacon::new(
                                 recv_cfg.installation_id,
-                                recv_cfg.username.clone(),
+                                recv_username_rx.borrow().clone(),
                                 recv_cfg.device_name.clone(),
                                 recv_cfg.tcp_port,
                                 recv_cfg.short_fingerprint.clone(),
@@ -296,26 +345,31 @@ fn spawn_udp_discovery(
             }
         });
 
-        // Broadcaster loop (fires immediately, then every 5 seconds to discover new members quickly).
+        // Broadcaster loop (fires immediately, every 5 seconds, and right after a rename).
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = ticker.tick() => {
-                    let beacon = DiscoveryBeacon::new(
-                        cfg.installation_id,
-                        cfg.username.clone(),
-                        cfg.device_name.clone(),
-                        cfg.tcp_port,
-                        cfg.short_fingerprint.clone(),
-                        false,
-                    );
-                    if let Ok(bytes) = serde_json::to_vec(&beacon) {
-                        let targets = local_broadcast_targets(cfg.interface.as_deref(), cfg.discovery_port);
-                        for target in targets {
-                            let _ = sock.send_to(&bytes, target).await;
-                        }
+                _ = ticker.tick() => {}
+                res = username_rx.changed() => {
+                    if res.is_err() {
+                        break;
                     }
+                }
+            }
+            let beacon = DiscoveryBeacon::new(
+                cfg.installation_id,
+                username_rx.borrow().clone(),
+                cfg.device_name.clone(),
+                cfg.tcp_port,
+                cfg.short_fingerprint.clone(),
+                false,
+            );
+            if let Ok(bytes) = serde_json::to_vec(&beacon) {
+                let targets = local_broadcast_targets(cfg.interface.as_deref(), cfg.discovery_port);
+                for target in targets {
+                    let _ = sock.send_to(&bytes, target).await;
                 }
             }
         }
@@ -345,5 +399,59 @@ fn sanitize_mdns_label(s: &str) -> String {
         "offcord-host".to_string()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn update_username_re_announces_live() {
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let discovery_port = {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.local_addr().unwrap().port()
+        };
+
+        let cfg = DiscoveryConfig {
+            installation_id: Uuid::new_v4(),
+            username: "OldName".into(),
+            device_name: "host".into(),
+            short_fingerprint: "fp".into(),
+            tcp_port: 45454,
+            discovery_port,
+            interface: None,
+            enable_mdns: false,
+            enable_udp_fallback: true,
+        };
+        let (peer_tx, _peer_rx) = mpsc::channel(8);
+        let handle = start_discovery(cfg, peer_tx, CancellationToken::new());
+
+        let ask = async || {
+            let beacon = DiscoveryBeacon::new(
+                Uuid::new_v4(),
+                "Probe".into(),
+                "probe".into(),
+                12345,
+                "pfp".into(),
+                false,
+            );
+            probe
+                .send_to(&serde_json::to_vec(&beacon).unwrap(), ("127.0.0.1", discovery_port))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 2048];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(3), probe.recv_from(&mut buf))
+                .await
+                .expect("discovery beacon reply timed out")
+                .unwrap();
+            serde_json::from_slice::<DiscoveryBeacon>(&buf[..n]).unwrap()
+        };
+
+        assert_eq!(ask().await.username, "OldName");
+        handle.update_username("NewName");
+        assert_eq!(ask().await.username, "NewName");
+        handle.shutdown();
     }
 }

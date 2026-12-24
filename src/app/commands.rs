@@ -633,20 +633,82 @@ async fn handle_slash_command(
                 );
                 return Ok(());
             }
-            let old = std::mem::replace(&mut state.identity.username, new_name.clone());
-            state.config.profile.username = new_name.clone();
-            if let Err(e) = state.storage.update_local_profile(&state.identity) {
+            let old = state.identity.username.clone();
+            let mut new_identity = state.identity.clone();
+            new_identity.username = new_name.clone();
+            let mut new_config = state.config.clone();
+            new_config.profile.username = new_name.clone();
+
+            // Persist config first, then SQLite; if SQLite fails, restore the old config so
+            // in-memory identity, config file, and database never diverge.
+            if let Some(path) = state.config_save_path.clone() {
+                if let Err(e) = new_config.save(&path) {
+                    state.push_notice("ERR", format!("Rename could not be saved: {e}"));
+                    return Ok(());
+                }
+            }
+            if let Err(e) = state.storage.update_local_profile(&new_identity) {
+                if let Some(path) = state.config_save_path.clone() {
+                    let _ = state.config.save(&path);
+                }
                 state.push_notice("ERR", format!("Rename could not be saved: {e}"));
                 return Ok(());
             }
-            if let Some(path) = state.config_save_path.clone() {
-                if let Err(e) = state.config.save(&path) {
-                    state.push_notice("WARN", format!("Renamed, but config was not saved: {e}"));
+            state.identity = new_identity;
+            state.config = new_config;
+            let _ = net_cmd
+                .send(NetworkCommand::UpdateIdentity {
+                    username: new_name.clone(),
+                })
+                .await;
+            let _ = net_cmd
+                .send(NetworkCommand::BroadcastPacket {
+                    packet: Packet::ProfileUpdate {
+                        username: new_name.clone(),
+                        status: state.identity.status.clone(),
+                        description: state.identity.description.clone(),
+                    },
+                })
+                .await;
+            // Keep room member panels in sync with the new display name.
+            let my_id = state.identity.installation_id;
+            let room_ids: Vec<Uuid> = state
+                .rooms
+                .list_rooms()
+                .iter()
+                .map(|r| r.room_id)
+                .collect();
+            for room_id in room_ids {
+                if let Some(room) = state.rooms.get_mut(room_id) {
+                    let mut changed = false;
+                    for m in &mut room.members {
+                        if m.peer_id == my_id {
+                            m.username = new_name.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed && room.is_host(my_id) {
+                        let sync = Packet::RoomMemberSync {
+                            room_id,
+                            members: room.members.clone(),
+                            event: format!("@{old} renamed to @{new_name}"),
+                        };
+                        for m in &room.members {
+                            if m.peer_id != my_id {
+                                let _ = net_cmd
+                                    .send(NetworkCommand::SendPacket {
+                                        peer_id: m.peer_id,
+                                        packet: sync.clone(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
                 }
             }
+            state.request_identity_refresh = true;
             state.push_notice("OK", format!("Renamed @{old} to @{new_name}."));
-            state.status_hint =
-                format!("Username is now @{new_name} (restart to advertise it to peers)");
+            state.status_hint = format!("Username is now @{new_name} (advertised to peers live)");
         }
         "/users" => {
             state.select_conversation(SelectedConversation::SystemLog);

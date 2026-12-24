@@ -85,7 +85,18 @@ enum Commands {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let mut cfg = AppConfig::load_or_default(cli.config.as_deref())?;
+    let has_custom_data_dir = cli.data_dir.is_some();
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    // An isolated `--data-dir` gets its own config.toml so `/rename` and other config
+    // changes persist on restart without touching the user's global config.
+    let config_path = cli.config.clone().unwrap_or_else(|| {
+        if has_custom_data_dir {
+            data_dir.join("config.toml")
+        } else {
+            default_config_path()
+        }
+    });
+    let mut cfg = AppConfig::load_or_default(Some(&config_path))?;
     let username_explicit = cli.username.is_some();
     if let Some(u) = cli.username {
         cfg.profile.username = sanitize_username(&u);
@@ -115,8 +126,6 @@ async fn main() -> Result<()> {
     }
     cfg.validate()?;
 
-    let has_custom_data_dir = cli.data_dir.is_some();
-    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     std::fs::create_dir_all(&data_dir)?;
 
     // Log ONLY to a private file inside data_dir so TUI rendering is never corrupted.
@@ -166,11 +175,6 @@ async fn main() -> Result<()> {
             Ok(())
         }
         None => {
-            let config_save_path = if cli.config.is_some() || !has_custom_data_dir {
-                Some(cli.config.clone().unwrap_or_else(default_config_path))
-            } else {
-                None
-            };
             run_tui(
                 cfg,
                 &data_dir,
@@ -178,7 +182,7 @@ async fn main() -> Result<()> {
                 cli.phoenix,
                 phoenix_theme,
                 username_explicit,
-                config_save_path.as_deref(),
+                Some(&config_path),
             )
             .await
         }

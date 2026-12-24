@@ -11,7 +11,7 @@ use uuid::Uuid;
 use offcord::config::NetworkConfig;
 use offcord::identity::PeerTrust;
 use offcord::messaging::{open_direct_message, seal_direct_message};
-use offcord::network::{NetworkEvent, NetworkManager};
+use offcord::network::{NetworkCommand, NetworkEvent, NetworkManager};
 use offcord::protocol::{AckStatus, Packet};
 use offcord::rooms::{open_global_message, seal_global_message, GLOBAL_ROOM_ID};
 use offcord::storage::Storage;
@@ -393,5 +393,105 @@ async fn blocked_peer_cannot_connect() {
     .unwrap();
 
     assert!(rejected, "blocked peer must be rejected during handshake");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn rename_is_advertised_in_new_handshakes() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let st_a = Storage::open(&dir_a.path().join("a.db"), true, None).unwrap();
+    let st_b = Storage::open(&dir_b.path().join("b.db"), true, None).unwrap();
+
+    let id_a = st_a.load_or_create_identity("Original", "host-a").unwrap();
+    let id_b = st_b.load_or_create_identity("Bob", "host-b").unwrap();
+
+    let cancel = CancellationToken::new();
+    let (ev_tx_a, _ev_rx_a) = mpsc::channel(64);
+    let (ev_tx_b, mut ev_rx_b) = mpsc::channel(64);
+    let net_cfg = NetworkConfig {
+        tcp_port: 0,
+        no_discovery: true,
+        ..NetworkConfig::default()
+    };
+
+    let mgr_a = NetworkManager::start(
+        id_a.clone(),
+        net_cfg.clone(),
+        st_a,
+        true,
+        30,
+        2 * 1024 * 1024,
+        ev_tx_a,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let mgr_b = NetworkManager::start(
+        id_b.clone(),
+        net_cfg,
+        st_b,
+        true,
+        30,
+        2 * 1024 * 1024,
+        ev_tx_b,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+
+    mgr_a
+        .command_sender()
+        .send(NetworkCommand::UpdateIdentity {
+            username: "RenamedLive".into(),
+        })
+        .await
+        .unwrap();
+
+    let addr = format!("127.0.0.1:{}", mgr_b.local_addr.port())
+        .parse()
+        .unwrap();
+    mgr_a.connect(addr).await.unwrap();
+
+    let seen = timeout(Duration::from_secs(10), async {
+        while let Some(ev) = ev_rx_b.recv().await {
+            if let NetworkEvent::PeerConnected(info) = ev {
+                return info.identity.username;
+            }
+        }
+        String::new()
+    })
+    .await
+    .expect("handshake timed out");
+
+    assert_eq!(seen, "RenamedLive");
+
+    // Live rename broadcast reaches already-connected peers without reconnecting.
+    mgr_a
+        .command_sender()
+        .send(NetworkCommand::BroadcastPacket {
+            packet: Packet::ProfileUpdate {
+                username: "RenamedAgain".into(),
+                status: "Online".into(),
+                description: String::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let live = timeout(Duration::from_secs(5), async {
+        while let Some(ev) = ev_rx_b.recv().await {
+            if let NetworkEvent::PacketReceived {
+                packet: Packet::ProfileUpdate { username, .. },
+                ..
+            } = ev
+            {
+                return username;
+            }
+        }
+        String::new()
+    })
+    .await
+    .expect("profile update timed out");
+    assert_eq!(live, "RenamedAgain");
     cancel.cancel();
 }

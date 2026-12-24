@@ -1,5 +1,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -43,6 +45,28 @@ use crate::ui::{
     play_splash, prompt_first_run_username, render_app, OnboardingExit, SplashExit, TerminalGuard,
 };
 use crate::updater::{check_and_update, is_recent_restart_ts, UpdateOutcome};
+
+/// Start at most one `check_and_update` at a time; returns false if one is already running.
+fn spawn_update_check(
+    manual: bool,
+    tx: &mpsc::Sender<(bool, UpdateOutcome)>,
+    in_flight: &Arc<AtomicBool>,
+) -> bool {
+    if in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    let tx = tx.clone();
+    let flag = in_flight.clone();
+    tokio::spawn(async move {
+        let outcome = check_and_update(None).await;
+        flag.store(false, Ordering::SeqCst);
+        let _ = tx.send((manual, outcome)).await;
+    });
+    true
+}
 
 pub async fn run_tui(
     mut config: AppConfig,
@@ -168,8 +192,10 @@ pub async fn run_tui(
     let mut last_metrics_refresh = Instant::now();
 
     let (update_tx, mut update_rx) = mpsc::channel::<(bool, UpdateOutcome)>(8);
+    let update_in_flight = state.update_in_flight.clone();
     if config.update.auto_update {
         let tx = update_tx.clone();
+        let bg_in_flight = update_in_flight.clone();
         let bg_cancel = cancel.clone();
         let interval = Duration::from_secs(config.update.check_interval_mins.max(5) * 60);
         let now_secs = std::time::SystemTime::now()
@@ -193,11 +219,17 @@ pub async fn run_tui(
                 _ = tokio::time::sleep(initial_delay) => {}
             }
             loop {
-                let outcome = check_and_update(None).await;
-                let updated = matches!(outcome, UpdateOutcome::Updated { .. });
-                let _ = tx.send((false, outcome)).await;
-                if updated {
-                    break;
+                if bg_in_flight
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    let outcome = check_and_update(None).await;
+                    bg_in_flight.store(false, Ordering::SeqCst);
+                    let updated = matches!(outcome, UpdateOutcome::Updated { .. });
+                    let _ = tx.send((false, outcome)).await;
+                    if updated {
+                        break;
+                    }
                 }
                 tokio::select! {
                     _ = bg_cancel.cancelled() => break,
@@ -211,27 +243,32 @@ pub async fn run_tui(
         if state.phoenix.take_clear_request() {
             let _ = guard.clear_screen();
         }
+        if state.request_identity_refresh {
+            state.request_identity_refresh = false;
+            if let Some(ref handle) = discovery_handle {
+                handle.update_username(&state.identity.username);
+            }
+        }
         if state.request_manual_update {
             state.request_manual_update = false;
-            state.update_anim_tick = 0;
-            state.update_popup = Some(UpdatePopup {
-                status: UpdatePopupStatus::Checking,
-                title: "CHECKING FOR UPDATES".to_string(),
-                current_version: format!("v{APP_VERSION}"),
-                target_version: None,
-                message: "Contacting PyPI / GitHub for the latest release.".to_string(),
-                detail: Some("Updates download & restart automatically.".to_string()),
-                started_at: Instant::now(),
-                restart_at: None,
-                restart_total: Duration::from_secs(3),
-                rebuilt_path: None,
-            });
-            state.overlay = OverlayView::Update;
-            let tx = update_tx.clone();
-            tokio::spawn(async move {
-                let outcome = check_and_update(None).await;
-                let _ = tx.send((true, outcome)).await;
-            });
+            if spawn_update_check(true, &update_tx, &update_in_flight) {
+                state.update_anim_tick = 0;
+                state.update_popup = Some(UpdatePopup {
+                    status: UpdatePopupStatus::Checking,
+                    title: "CHECKING FOR UPDATES".to_string(),
+                    current_version: format!("v{APP_VERSION}"),
+                    target_version: None,
+                    message: "Contacting PyPI / GitHub for the latest release.".to_string(),
+                    detail: Some("Updates download & restart automatically.".to_string()),
+                    started_at: Instant::now(),
+                    restart_at: None,
+                    restart_total: Duration::from_secs(3),
+                    rebuilt_path: None,
+                });
+                state.overlay = OverlayView::Update;
+            } else {
+                state.status_hint = "An update check is already in progress...".to_string();
+            }
         }
         // Trigger automatic restart once countdown expires (never during Phoenix Mode).
         if !state.phoenix.is_active() {
@@ -1394,6 +1431,74 @@ async fn auto_dial_discovered_peers(state: &mut AppState, net_cmd: &mpsc::Sender
     }
 }
 
+/// Apply a peer's live profile change to all local views (peers, saved DB, discovery,
+/// room member panels) and re-sync room membership if we host any affected room.
+async fn apply_peer_profile_update(
+    state: &mut AppState,
+    from: Uuid,
+    username: String,
+    status: String,
+    description: String,
+    net_cmd: &mpsc::Sender<NetworkCommand>,
+) {
+    // Preserve the unique-username invariant even against a peer sending a conflicting update.
+    if state.username_in_use(&username, Some(from)).is_some() {
+        warn!(peer_id = %from, username = %username, "ignoring conflicting profile update");
+        return;
+    }
+    if let Some(p) = state.peers.get_mut(&from) {
+        p.identity.username = username.clone();
+        p.identity.status = status.clone();
+        p.identity.description = description.clone();
+        let identity = p.identity.clone();
+        let trust = p.trust;
+        let addr = p.addr.map(|a| a.to_string());
+        let _ = state.storage.upsert_peer(&identity, trust, addr.as_deref());
+    }
+    if let Some(d) = state.discovered.get_mut(&from) {
+        d.username = username.clone();
+    }
+
+    let my_id = state.identity.installation_id;
+    let room_ids: Vec<Uuid> = state.rooms.list_rooms().iter().map(|r| r.room_id).collect();
+    for room_id in room_ids {
+        let mut host_sync = None;
+        if let Some(room) = state.rooms.get_mut(room_id) {
+            let mut changed = false;
+            for m in &mut room.members {
+                if m.peer_id == from {
+                    m.username = username.clone();
+                    changed = true;
+                }
+            }
+            if changed && room.is_host(my_id) {
+                host_sync = Some(Packet::RoomMemberSync {
+                    room_id,
+                    members: room.members.clone(),
+                    event: format!("@{username} updated profile"),
+                });
+            }
+        }
+        if let Some(sync) = host_sync {
+            let targets: Vec<Uuid> = state
+                .rooms
+                .get_room(room_id)
+                .map(|r| r.members.iter().map(|m| m.peer_id).collect())
+                .unwrap_or_default();
+            for pid in targets {
+                if pid != my_id {
+                    let _ = net_cmd
+                        .send(NetworkCommand::SendPacket {
+                            peer_id: pid,
+                            packet: sync.clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+}
+
 async fn handle_network_event(
     state: &mut AppState,
     event: NetworkEvent,
@@ -1830,11 +1935,7 @@ async fn handle_packet(
             status,
             description,
         } => {
-            if let Some(p) = state.peers.get_mut(&from) {
-                p.identity.username = username;
-                p.identity.status = status;
-                p.identity.description = description;
-            }
+            apply_peer_profile_update(state, from, username, status, description, net_cmd).await;
         }
         Packet::RoomInvite {
             room_name,
@@ -2952,7 +3053,10 @@ mod tests {
     #[tokio::test]
     async fn rename_rejects_taken_names_and_persists_new_one() {
         let mut state = test_state();
-        let (net_cmd, _rx) = mpsc::channel(8);
+        let (net_cmd, mut rx) = mpsc::channel(8);
+        let cfg_dir = std::env::temp_dir().join(format!("offcord-rename-test-{}", Uuid::new_v4()));
+        let cfg_path = cfg_dir.join("config.toml");
+        state.config_save_path = Some(cfg_path.clone());
         state.storage.save_identity(&state.identity).unwrap();
         add_online_peer(&mut state, "lix");
 
@@ -2985,12 +3089,146 @@ mod tests {
             state.storage.load_identity().unwrap().unwrap().username,
             "Neo"
         );
+        assert_eq!(
+            AppConfig::load_or_default(Some(&cfg_path))
+                .unwrap()
+                .profile
+                .username,
+            "Neo"
+        );
+        assert!(state.request_identity_refresh);
+        match rx.try_recv() {
+            Ok(NetworkCommand::UpdateIdentity { username }) => assert_eq!(username, "Neo"),
+            other => panic!("expected UpdateIdentity command, got {other:?}"),
+        }
+        match rx.try_recv() {
+            Ok(NetworkCommand::BroadcastPacket {
+                packet: Packet::ProfileUpdate { username, .. },
+            }) => assert_eq!(username, "Neo"),
+            other => panic!("expected ProfileUpdate broadcast, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(cfg_dir);
 
         // Case-only change is allowed, exact same name is a no-op.
         handle_submit(&mut state, "/rename neo".into(), &net_cmd)
             .await
             .unwrap();
         assert_eq!(state.identity.username, "neo");
+    }
+
+    #[tokio::test]
+    async fn rename_rolls_back_config_when_storage_save_fails() {
+        let mut state = test_state();
+        let (net_cmd, mut rx) = mpsc::channel(8);
+        let cfg_dir = std::env::temp_dir().join(format!("offcord-rename-rollback-{}", Uuid::new_v4()));
+        let cfg_path = cfg_dir.join("config.toml");
+        let original_username = state.config.profile.username.clone();
+        state.config_save_path = Some(cfg_path.clone());
+        state.config.save(&cfg_path).unwrap();
+        state.storage.save_identity(&state.identity).unwrap();
+        state
+            .storage
+            .exec_for_tests(
+                "CREATE TRIGGER fail_profile_update BEFORE UPDATE ON identity_keys \
+                 BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
+            )
+            .unwrap();
+
+        handle_submit(&mut state, "/rename Neo".into(), &net_cmd)
+            .await
+            .unwrap();
+
+        assert_eq!(state.identity.username, "Alice");
+        assert_eq!(state.config.profile.username, original_username);
+        assert_eq!(
+            AppConfig::load_or_default(Some(&cfg_path))
+                .unwrap()
+                .profile
+                .username,
+            original_username
+        );
+        assert_eq!(
+            state.storage.load_identity().unwrap().unwrap().username,
+            "Alice"
+        );
+        assert!(!state.request_identity_refresh);
+        assert!(rx.try_recv().is_err());
+        assert!(state
+            .system_notices
+            .iter()
+            .any(|n| n.text.contains("Rename could not be saved")));
+        let _ = std::fs::remove_dir_all(cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn profile_update_refreshes_connected_peer_everywhere() {
+        let mut state = test_state();
+        let (net_cmd, mut rx) = mpsc::channel(16);
+        let pid = add_online_peer(&mut state, "OldName");
+        state.discovered.insert(
+            pid,
+            DiscoveredPeer {
+                installation_id: pid,
+                username: "OldName".into(),
+                device_name: "host-OldName".into(),
+                addr: "127.0.0.1:45454".parse().unwrap(),
+                short_fingerprint: String::new(),
+                source: "udp",
+            },
+        );
+        let room = state
+            .rooms
+            .create_hosted_room(&state.identity, "lobby".into(), String::new(), false, None)
+            .unwrap();
+        let room_id = room.room_id;
+        state.rooms.get_mut(room_id).unwrap().members.push(
+            crate::protocol::RoomMemberInfo {
+                peer_id: pid,
+                username: "OldName".into(),
+                role: "member".into(),
+                fingerprint: String::new(),
+            },
+        );
+
+        apply_peer_profile_update(
+            &mut state,
+            pid,
+            "NewName".into(),
+            "Online".into(),
+            String::new(),
+            &net_cmd,
+        )
+        .await;
+
+        assert_eq!(state.peers[&pid].identity.username, "NewName");
+        assert_eq!(state.discovered[&pid].username, "NewName");
+        assert_eq!(
+            state.storage.get_peer(pid).unwrap().unwrap().identity.username,
+            "NewName"
+        );
+        assert!(state.rooms.get_room(room_id).unwrap().members.iter().any(|m| {
+            m.peer_id == pid && m.username == "NewName"
+        }));
+        match rx.try_recv() {
+            Ok(NetworkCommand::SendPacket {
+                packet: Packet::RoomMemberSync { members, .. },
+                ..
+            }) => assert!(members.iter().any(|m| m.username == "NewName")),
+            other => panic!("expected RoomMemberSync, got {other:?}"),
+        }
+
+        // A conflicting rename to a name already used by someone else is ignored.
+        let my_name = state.identity.username.clone();
+        apply_peer_profile_update(
+            &mut state,
+            pid,
+            my_name,
+            "Online".into(),
+            String::new(),
+            &net_cmd,
+        )
+        .await;
+        assert_eq!(state.peers[&pid].identity.username, "NewName");
     }
 
     #[tokio::test]

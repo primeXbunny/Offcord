@@ -40,11 +40,14 @@
 - **End-to-end encrypted chat:** Mutual identity verification (Ed25519) and encrypted payloads (X25519 + HKDF-SHA256 + ChaCha20-Poly1305).
 - **Automatic `#global` channel:** Connected peers can chat immediately in a shared global channel.
 - **Private secret-code rooms:** Create/join rooms with masked secret codes (`/create`, `/room <code>`); codes are Argon2id-hashed.
-- **Direct messages and typing indicators:** Real-time DM/chat status updates across supported conversations.
-- **Offcord Drop file transfer:** Chunked LAN transfers with pause/resume and SHA-256 integrity verification.
-- **Phoenix Mode (`F12`):** Privacy decoy screen that shows a realistic package-installation UI while hiding chat content.
+- **Direct messages and typing indicators:** Real-time DM/chat status updates across supported conversations, plus `@mention` autocomplete/highlighting.
+- **Anonymous Mode (`Alt+A` / `Ctrl+A`):** Hides your display name in DMs, `#global`, rooms, typing indicators, reactions, and connect requests (`@Anonymous` for everyone) while TLS/Ed25519 authentication stays bound to your real installation identity.
+- **Offcord Drop file transfer:** Chunked LAN transfers with pause/resume, `~`/quoted paths, empty-file support, and SHA-256 integrity verification; received files can be browsed (`F3`, `/drops`), previewed as text in the TUI (`/view`), or opened with your system viewer (`/open`).
+- **Password-protected drops:** `/file <PATH> --password <PW>` (or `/file "<PATH>" <PW>`) requires the recipient to enter the password before viewing/opening the saved drop; the password is stored as an Argon2id hash.
+- **Live unique usernames:** `/rename NAME` rejects names already in use and immediately updates connected friends, discovery beacons, saved contacts, and room member lists — no restart needed.
+- **Phoenix Mode (`F12`):** Privacy decoy screen that shows a realistic package-installation UI (auto-running simulated `apt update` / `apt upgrade` output) while hiding chat content; `Ctrl+C` cancels the decoy queue.
 - **Local-first storage:** Bundled SQLite storage with optional encryption/passphrase protection.
-- **Optional updater:** Manual/background update checks with offline-safe behavior (`/update`, `offcord update`).
+- **Optional updater:** Manual/background update checks with offline-safe behavior (`/update`, `offcord update`) and a clickable `↑ UPDATE` badge in the bottom-right status bar that updates automatically when clicked.
 
 ---
 
@@ -67,6 +70,7 @@ Offcord runs on **Linux**, **macOS**, **Windows**, and **Termux on Android**:
 - **Windows:** Rust with the MSVC (or GNU) toolchain; use Windows Terminal for best key/Unicode support.
 - **Termux:** `pkg install rust clang` then build as below. `termux-open` (shipped with Termux) opens received files in Android apps.
 - **Keys:** `Alt+A` needs Option-as-Meta on macOS (iTerm2/Terminal setting); `Ctrl+A` is an alias everywhere. On macOS, `F1`–`F12` may need the `Fn` key.
+- **CI verification:** `.github/workflows/ci.yml` runs `cargo test --locked` and `cargo build --release --locked` on `ubuntu-latest`, `windows-latest`, and `macos-latest`. Termux/Android needs a real-device check for `termux-open`.
 
 ### Prerequisites
 - Rust toolchain (`cargo`, `rustc`)
@@ -111,6 +115,8 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 ./target/release/offcord --username Bob --port 45464 --data-dir /tmp/offcord-bob --no-discovery --connect 127.0.0.1:45454
 ```
 
+Each `--data-dir` gets its own `config.toml`, so `/rename` persists per instance without modifying your global config.
+
 ---
 
 ## How It Works
@@ -118,9 +124,10 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 1. **Discovery:** Peers discover each other on the local network (mDNS, with UDP/manual-IP fallback).
 2. **Connection & identity:** Peers connect over TLS and verify identity using mutual Ed25519 signatures with TOFU key pinning.
 3. **Encrypted messaging:** Direct messages and `#global` are encrypted end-to-end (X25519 + HKDF-SHA256 + ChaCha20-Poly1305) and signed.
-4. **Rooms & transfers:** Private rooms use secret codes (Argon2id-hashed). File transfers are chunked and verified with SHA-256.
-5. **Phoenix Mode:** `F12` switches to a realistic package-install decoy screen while networking/transfers continue in the background.
-6. **Anonymous Mode:** `Alt+A` hides your display name — outgoing DMs, `#global`, room messages, reactions, and typing indicators show `@Anonymous` to everyone, while Ed25519/TLS authentication still uses your real installation key (display-level privacy, not cryptographic unlinkability).
+4. **Rooms & transfers:** Private rooms use secret codes (Argon2id-hashed). File transfers are chunked and verified with SHA-256; password-protected drops gate viewing/opening with an Argon2id hash carried in `FileOffer`.
+5. **Live profile updates:** `/rename` updates local config/SQLite, the handshake identity, mDNS/UDP beacons, and broadcasts `ProfileUpdate` so already-connected peers, saved contacts, and room member lists change without a restart.
+6. **Phoenix Mode:** `F12` switches to a realistic package-install decoy screen while networking/transfers continue in the background. The renderer receives only metrics and decoy state — never chat, peer, or notification data.
+7. **Anonymous Mode:** `Alt+A` hides your display name — outgoing DMs, `#global`, room messages, reactions, and typing indicators show `@Anonymous` to everyone, while Ed25519/TLS authentication still uses your real installation key (display-level privacy, not cryptographic unlinkability). The `anonymous` flag is bound into AEAD AAD, so mixed old/new peers may fail to decrypt anonymous-flagged messages.
 
 ## Security
 
@@ -133,8 +140,8 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 - **Transport/auth:** `rustls` (ring) TLS, Ed25519 mutual authentication, TOFU key pinning.
 - **Message confidentiality/integrity:** X25519 key agreement, HKDF-SHA256, ChaCha20-Poly1305, signed payloads/AAD.
 - **Local data:** SQLite storage with at-rest encryption (and optional passphrase).
-- **File transfer safety:** Path sanitization, non-overwriting saves, SHA-256 verification.
-- **Abuse resistance:** Frame/connection/rate limits and terminal-output sanitization.
+- **File transfer safety:** Path sanitization (Windows-safe), non-overwriting saves, SHA-256 verification, and optional Argon2id-gated drop viewing/opening (file bytes use the existing E2EE transfer channel; saved files are not separately content-encrypted on disk).
+- **Abuse resistance:** Frame/connection/rate limits, duplicate-username rejection, and terminal-output sanitization.
 
 ---
 
@@ -142,7 +149,7 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 
 | Shortcut / Command | Description |
 | :--- | :--- |
-| `F12` / `Ctrl+P` | Toggle Phoenix Mode (package-install decoy screen) |
+| `F12` / `Ctrl+P` | Toggle Phoenix Mode (package-install decoy screen; auto-runs simulated update commands, `Ctrl+C` cancels) |
 | `Alt+A` / `Ctrl+A` | Toggle Anonymous Mode (your name is hidden from peers) |
 | `@name` | Mention a user — autocompletes from peers/room members; `↑/↓` to pick, `Tab`/`Enter` to insert |
 | `Tab` / `Shift+Tab` | Switch between `#global`, status, rooms, and DMs |
@@ -155,13 +162,13 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/offcord" ~/.local/bin/offco
 | `/msg USER TEXT` | Send an encrypted direct message |
 | `/connect IP[:PORT]`, `/disconnect USER`, `/block USER` | Manage peer connections and blocklist |
 | `/users`, `/me`, `/ping USER`, `/network` | Inspect peers, identity, latency, and interfaces |
-| `/rename NAME` | Change your username (rejected if another known user already has it) |
-| `/file PATH [PW]` | Share a file (set `PW` to require a password before it can be viewed) |
+| `/rename NAME` | Change your username (unique; advertised live to connected peers, discovery, saved contacts, and rooms) |
+| `/file PATH [--password PW]` | Share a file (`~` and quoted paths supported; `--password PW`, or trailing `PW` after a quoted path, gates viewing/opening) |
 | `/accept`, `/reject`, `/pause`, `/resume`, `/cancel <ID>` | Control file transfers |
-| `/drops`, `/view <ID|NAME>`, `/open <ID|NAME>` | Browse received files; `/open` shows text in a popup (asking the password first) or opens it with your system viewer |
+| `/drops`, `/view <ID|NAME>`, `/open <ID|NAME>` | Browse received files; `/view` previews text in the TUI, `/open` previews text or opens with your system viewer (both ask for the file password first if protected) |
 | `/edit`, `/delete`, `/reply`, `/react <ID> ...` | Message actions |
 | `/search TEXT`, `/history` | Search local history |
-| `/update` | Check for updates and rebuild (when available) |
+| `↑ UPDATE` badge / `/update` | Bottom-right status badge appears when a new release exists; clicking it checks, installs, and auto-restarts (same path as `/update`) |
 | `/settings`, `/phoenix`, `/normal`, `/quit` | Settings and mode control |
 
 ---
