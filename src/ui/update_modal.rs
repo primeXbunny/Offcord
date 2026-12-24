@@ -136,7 +136,12 @@ pub fn render_update_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
     let mut y = inner.y;
 
     // 1. Slim animated shimmer bar across the top of the card body.
-    render_shimmer_line(frame, Rect::new(inner.x, y, inner.width, 1), tick, data.status);
+    render_shimmer_line(
+        frame,
+        Rect::new(inner.x, y, inner.width, 1),
+        tick,
+        data.status,
+    );
     y += 1;
 
     // 2. Hero title line with animated spinner / icon + elapsed timer.
@@ -150,10 +155,8 @@ pub fn render_update_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
 
     let header_line = if data.status == UpdatePopupStatus::Checking {
         let dots = ".".repeat((tick / 8) % 4);
-        let title_spans = gradient_spans(
-            &format!("{}  {}", icon, data.title),
-            (tick as f32) * 0.035,
-        );
+        let title_spans =
+            gradient_spans(&format!("{}  {}", icon, data.title), (tick as f32) * 0.035);
         let mut all = title_spans;
         all.push(Span::styled(
             format!("{dots:<3}  "),
@@ -168,7 +171,9 @@ pub fn render_update_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
         Line::from(vec![
             Span::styled(
                 format!("{icon}  "),
-                Style::default().fg(rgb(icon_col)).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(rgb(icon_col))
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 data.title.as_str(),
@@ -252,9 +257,7 @@ pub fn render_update_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
                     } else if i == stage {
                         spans.push(Span::styled(
                             format!("◈ {label}"),
-                            Style::default()
-                                .fg(rgb(CYAN))
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(rgb(CYAN)).add_modifier(Modifier::BOLD),
                         ));
                     } else {
                         spans.push(Span::styled(
@@ -331,30 +334,57 @@ pub fn render_update_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
     let footer_y = inner.y + inner.height - 1;
     let footer = match data.status {
         UpdatePopupStatus::Updated if restart_remaining.is_some() => Line::from(vec![
-            Span::styled("R", Style::default().fg(rgb(GREEN)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "R",
+                Style::default().fg(rgb(GREEN)).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" / ", Style::default().fg(rgb(SUBTLE))),
-            Span::styled("Enter", Style::default().fg(rgb(GREEN)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Enter",
+                Style::default().fg(rgb(GREEN)).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" Restart now   •   ", Style::default().fg(rgb(MUTED))),
-            Span::styled("Esc", Style::default().fg(rgb(TEXT)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Esc",
+                Style::default().fg(rgb(TEXT)).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" Cancel restart", Style::default().fg(rgb(MUTED))),
         ]),
         UpdatePopupStatus::Updated => Line::from(vec![
-            Span::styled("R", Style::default().fg(rgb(GREEN)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "R",
+                Style::default().fg(rgb(GREEN)).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" Restart now   •   ", Style::default().fg(rgb(MUTED))),
-            Span::styled("Esc", Style::default().fg(rgb(TEXT)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Esc",
+                Style::default().fg(rgb(TEXT)).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" Close   •   ", Style::default().fg(rgb(MUTED))),
             Span::styled("Ctrl+Q", Style::default().fg(rgb(MUTED))),
             Span::styled(" Quit", Style::default().fg(rgb(MUTED))),
         ]),
         UpdatePopupStatus::Checking => Line::from(vec![
-            Span::styled("Esc", Style::default().fg(rgb(TEXT)).add_modifier(Modifier::BOLD)),
-            Span::styled(" Hide in background   •   ", Style::default().fg(rgb(MUTED))),
+            Span::styled(
+                "Esc",
+                Style::default().fg(rgb(TEXT)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " Hide in background   •   ",
+                Style::default().fg(rgb(MUTED)),
+            ),
             Span::styled("✦ Bunny & Lix", Style::default().fg(rgb(SUBTLE))),
         ]),
         _ => Line::from(vec![
-            Span::styled("Enter", Style::default().fg(rgb(CYAN)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Enter",
+                Style::default().fg(rgb(CYAN)).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" / ", Style::default().fg(rgb(SUBTLE))),
-            Span::styled("Esc", Style::default().fg(rgb(CYAN)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Esc",
+                Style::default().fg(rgb(CYAN)).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" Close", Style::default().fg(rgb(MUTED))),
         ]),
     };
@@ -390,11 +420,16 @@ fn render_shimmer_line(frame: &mut Frame<'_>, area: Rect, tick: usize, status: U
         let mut col = match status {
             UpdatePopupStatus::Checking => brand_gradient(nx * 0.85 - phase),
             UpdatePopupStatus::Updated => lerp_rgb(GREEN, CYAN, (nx - phase).rem_euclid(1.0)),
-            UpdatePopupStatus::Available => lerp_rgb(AMBER, (255, 224, 130), (nx - phase).rem_euclid(1.0)),
+            UpdatePopupStatus::Available => {
+                lerp_rgb(AMBER, (255, 224, 130), (nx - phase).rem_euclid(1.0))
+            }
             UpdatePopupStatus::UpToDate => lerp_rgb(INDIGO, CYAN, nx),
             UpdatePopupStatus::Error => lerp_rgb(RED, AMBER, nx * 0.5),
         };
-        if matches!(status, UpdatePopupStatus::Checking | UpdatePopupStatus::Updated) {
+        if matches!(
+            status,
+            UpdatePopupStatus::Checking | UpdatePopupStatus::Updated
+        ) {
             let dist = (nx - pulse).abs().min(1.0 - (nx - pulse).abs());
             if dist < 0.09 {
                 col = lerp_rgb(col, (255, 255, 255), (1.0 - dist / 0.09) * 0.7);
@@ -490,10 +525,26 @@ mod tests {
         let mut term = Terminal::new(backend).unwrap();
 
         for (status, title, expected) in [
-            (UpdatePopupStatus::Checking, "CHECKING FOR UPDATES", "CONNECT"),
-            (UpdatePopupStatus::Updated, "OFFCORD UPDATED", "Auto-restarting"),
-            (UpdatePopupStatus::Available, "UPDATE AVAILABLE", "UPDATE AVAILABLE"),
-            (UpdatePopupStatus::UpToDate, "YOU'RE UP TO DATE", "UP TO DATE"),
+            (
+                UpdatePopupStatus::Checking,
+                "CHECKING FOR UPDATES",
+                "CONNECT",
+            ),
+            (
+                UpdatePopupStatus::Updated,
+                "OFFCORD UPDATED",
+                "Auto-restarting",
+            ),
+            (
+                UpdatePopupStatus::Available,
+                "UPDATE AVAILABLE",
+                "UPDATE AVAILABLE",
+            ),
+            (
+                UpdatePopupStatus::UpToDate,
+                "YOU'RE UP TO DATE",
+                "UP TO DATE",
+            ),
             (UpdatePopupStatus::Error, "UPDATE FAILED", "UPDATE ERROR"),
         ] {
             state.update_popup = Some(UpdatePopup {
@@ -512,9 +563,13 @@ mod tests {
                 restart_total: Duration::from_secs(3),
                 rebuilt_path: None,
             });
-            term.draw(|f| render_update_modal(f, f.area(), &state)).unwrap();
+            term.draw(|f| render_update_modal(f, f.area(), &state))
+                .unwrap();
             let text = buffer_text(&term);
-            assert!(text.contains(expected), "missing '{expected}' for {status:?}:\n{text}");
+            assert!(
+                text.contains(expected),
+                "missing '{expected}' for {status:?}:\n{text}"
+            );
         }
     }
 }

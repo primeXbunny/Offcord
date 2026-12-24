@@ -37,6 +37,7 @@ use crate::rooms::{
     decrypt_room_key_from_peer, open_global_message, open_room_message, RoomState,
     RoomStateBackend, GLOBAL_ROOM_ID,
 };
+use crate::security::{sanitize_remote_text, validate_text_message};
 use crate::storage::{Storage, StoredMessage};
 use crate::transfer::TransferState;
 use crate::ui::{
@@ -45,6 +46,15 @@ use crate::ui::{
     play_splash, prompt_first_run_username, render_app, OnboardingExit, SplashExit, TerminalGuard,
 };
 use crate::updater::{check_and_update, is_recent_restart_ts, UpdateOutcome};
+
+/// Clears the in-flight flag even if the update task panics or is cancelled.
+struct UpdateInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for UpdateInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Start at most one `check_and_update` at a time; returns false if one is already running.
 fn spawn_update_check(
@@ -61,8 +71,8 @@ fn spawn_update_check(
     let tx = tx.clone();
     let flag = in_flight.clone();
     tokio::spawn(async move {
+        let _guard = UpdateInFlightGuard(flag);
         let outcome = check_and_update(None).await;
-        flag.store(false, Ordering::SeqCst);
         let _ = tx.send((manual, outcome)).await;
     });
     true
@@ -361,8 +371,8 @@ pub async fn run_tui(
                         if current_ip.is_some() {
                             if !config.network.no_discovery {
                                 let (handle, mdns_ok, udp_ok) = spawn_discovery_service(
-                                    &config,
-                                    &identity,
+                                    &state.config,
+                                    &state.identity,
                                     net_mgr.local_addr.port(),
                                     &net_event_tx,
                                     &cancel,
@@ -370,6 +380,7 @@ pub async fn run_tui(
                                 state.mdns_active = mdns_ok;
                                 state.udp_active = udp_ok;
                                 discovery_handle = Some(handle);
+                                state.request_identity_refresh = true;
                             }
                             // Ping currently online peers so dead half-open sockets fail fast.
                             let online_ids: Vec<Uuid> = state
@@ -477,6 +488,28 @@ fn resolve_restart_binary(rebuilt_path: Option<&Path>) -> std::path::PathBuf {
         .next()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("offcord"))
+}
+
+/// Normalize untrusted remote passwords/secret codes without trimming spaces.
+fn sanitize_remote_password(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(256).collect()
+}
+
+fn sanitize_room_members(members: &mut [crate::protocol::RoomMemberInfo]) {
+    for m in members {
+        m.username = sanitize_remote_text(&m.username, 32);
+        m.role = sanitize_remote_text(&m.role, 16);
+    }
+}
+
+fn sanitize_remote_identity(ident: &mut crate::identity::PeerIdentity) {
+    ident.username = sanitize_remote_text(&ident.username, 32);
+    if ident.username.is_empty() {
+        ident.username = "offcord-user".to_string();
+    }
+    ident.device_name = sanitize_remote_text(&ident.device_name, 64);
+    ident.status = sanitize_remote_text(&ident.status, 64);
+    ident.description = sanitize_remote_text(&ident.description, 256);
 }
 
 const AUTO_RESTART_DELAY: Duration = Duration::from_secs(3);
@@ -1441,6 +1474,12 @@ async fn apply_peer_profile_update(
     description: String,
     net_cmd: &mpsc::Sender<NetworkCommand>,
 ) {
+    let username = sanitize_remote_text(&username, 32);
+    let status = sanitize_remote_text(&status, 64);
+    let description = sanitize_remote_text(&description, 256);
+    if username.is_empty() || !state.peers.contains_key(&from) {
+        return;
+    }
     // Preserve the unique-username invariant even against a peer sending a conflicting update.
     if state.username_in_use(&username, Some(from)).is_some() {
         warn!(peer_id = %from, username = %username, "ignoring conflicting profile update");
@@ -1769,6 +1808,7 @@ async fn handle_packet(
                 }
             } else {
                 let why = reason
+                    .map(|r| sanitize_remote_text(&r, 180))
                     .filter(|r| !r.trim().is_empty())
                     .map(|r| format!(" ({r})"))
                     .unwrap_or_default();
@@ -1802,7 +1842,11 @@ async fn handle_packet(
                 &signature,
                 anonymous,
             ) {
-                Ok(msg) => {
+                Ok(mut msg) => {
+                    let Ok(cleaned) = validate_text_message(&msg.content) else {
+                        return Ok(());
+                    };
+                    msg.content = cleaned;
                     if let Some(p) = state.peers.get_mut(&from) {
                         p.typing_until = None;
                         p.typing_anonymous = false;
@@ -1870,7 +1914,9 @@ async fn handle_packet(
                 &nonce,
                 &signature,
             ) {
-                let _ = state.storage.edit_message(msg_id, &new_text);
+                if let Ok(cleaned) = validate_text_message(&new_text) {
+                    let _ = state.storage.edit_message(msg_id, &cleaned);
+                }
                 if state.selected == SelectedConversation::DirectPeer(from) {
                     state.reload_current_conversation();
                 }
@@ -1878,11 +1924,25 @@ async fn handle_packet(
         }
         Packet::MessageDelete {
             msg_id,
+            author_id,
             room_id,
             timestamp,
             signature,
         } => {
-            if verify_delete(&sender.identity, msg_id, room_id, timestamp, &signature).is_ok() {
+            // The authenticated sender must match the signed author identity.
+            if author_id != from {
+                return Ok(());
+            }
+            if verify_delete(
+                &sender.identity,
+                msg_id,
+                author_id,
+                room_id,
+                timestamp,
+                &signature,
+            )
+            .is_ok()
+            {
                 let _ = state.storage.delete_message(msg_id);
                 state.reload_current_conversation();
             }
@@ -1894,6 +1954,10 @@ async fn handle_packet(
             anonymous,
             ..
         } => {
+            let emoji = sanitize_remote_text(&emoji, 16);
+            if emoji.is_empty() {
+                return Ok(());
+            }
             let display_name = if anonymous {
                 ANONYMOUS_DISPLAY_NAME
             } else {
@@ -1943,6 +2007,10 @@ async fn handle_packet(
             password_required,
             ..
         } => {
+            let room_name = sanitize_remote_text(&room_name, 32);
+            if room_name.is_empty() || host_id != from {
+                return Ok(());
+            }
             let pw_note = if password_required {
                 " (password required)"
             } else {
@@ -1955,13 +2023,14 @@ async fn handle_packet(
                     sender.identity.username
                 ),
             );
-            let _ = host_id;
         }
         Packet::RoomJoinRequest {
             room_id,
             room_name,
             password,
         } => {
+            let room_name = sanitize_remote_text(&room_name, 32);
+            let password = password.as_deref().map(sanitize_remote_password);
             let join_by_code = room_id.is_nil() && room_name.is_empty();
             let target_id = if join_by_code {
                 password.as_deref().and_then(|code| {
@@ -2018,23 +2087,35 @@ async fn handle_packet(
             room_name,
             description,
             host_id,
-            members,
+            mut members,
             encrypted_room_key_b64,
             room_key_nonce,
         } => {
+            if host_id != Some(from) {
+                state.push_notice(
+                    "SEC",
+                    "Rejected room join response not sent by the room host".to_string(),
+                );
+                return Ok(());
+            }
+            sanitize_room_members(&mut members);
             if !accepted {
                 state.push_notice(
                     "ERR",
                     format!(
                         "Room join declined: {}",
-                        reason.unwrap_or_else(|| "denied".into())
+                        sanitize_remote_text(&reason.unwrap_or_else(|| "denied".into()), 256)
                     ),
                 );
                 return Ok(());
             }
-            if let (Some(ct), Some(nonce), Some(name), Some(hid)) =
-                (encrypted_room_key_b64, room_key_nonce, room_name, host_id)
+            if let (Some(ct), Some(nonce), Some(name)) =
+                (encrypted_room_key_b64, room_key_nonce, room_name)
             {
+                let name = sanitize_remote_text(&name, 32);
+                if name.is_empty() {
+                    return Ok(());
+                }
                 match decrypt_room_key_from_peer(
                     &state.identity,
                     &sender.identity,
@@ -2046,8 +2127,11 @@ async fn handle_packet(
                         let room_state = RoomState {
                             room_id,
                             name: name.clone(),
-                            description: description.unwrap_or_default(),
-                            host_id: hid,
+                            description: sanitize_remote_text(
+                                &description.unwrap_or_default(),
+                                256,
+                            ),
+                            host_id: from,
                             is_private: false,
                             password_hash: None,
                             key_epoch: 1,
@@ -2073,6 +2157,14 @@ async fn handle_packet(
             encrypted_room_key_b64,
             room_key_nonce,
         } => {
+            let Some(room) = state.rooms.get_room(room_id).cloned() else {
+                return Ok(());
+            };
+            // Only the authenticated room host may rotate the room key, and epochs must advance.
+            if from != room.host_id || key_epoch <= room.key_epoch {
+                state.push_notice("SEC", "Rejected unauthorized room key rotation".to_string());
+                return Ok(());
+            }
             if let Ok(new_key) = decrypt_room_key_from_peer(
                 &state.identity,
                 &sender.identity,
@@ -2088,10 +2180,24 @@ async fn handle_packet(
             }
         }
         Packet::RoomMemberSync {
-            room_id, members, ..
+            room_id,
+            mut members,
+            event,
         } => {
+            let Some(room) = state.rooms.get_room(room_id).cloned() else {
+                return Ok(());
+            };
+            if from != room.host_id {
+                state.push_notice("SEC", "Rejected unauthorized room member sync".to_string());
+                return Ok(());
+            }
+            sanitize_room_members(&mut members);
+            let event = sanitize_remote_text(&event, 128);
             if let Some(room) = state.rooms.get_mut(room_id) {
                 room.members = members;
+            }
+            if !event.is_empty() {
+                state.push_notice("INFO", format!("#{}: {event}", room.name));
             }
         }
         Packet::RoomLeave { room_id } => {
@@ -2103,6 +2209,14 @@ async fn handle_packet(
             }
         }
         Packet::RoomClosed { room_id, reason } => {
+            let Some(room) = state.rooms.get_room(room_id).cloned() else {
+                return Ok(());
+            };
+            if from != room.host_id {
+                state.push_notice("SEC", "Rejected unauthorized room close".to_string());
+                return Ok(());
+            }
+            let reason = sanitize_remote_text(&reason, 256);
             // Wipe the stored channel too, otherwise it reappears after restart.
             let _ = state.storage.delete_room(room_id);
             if let Some(room) = state.rooms.remove_room(room_id) {
@@ -2116,7 +2230,7 @@ async fn handle_packet(
             room_id,
             msg_id,
             sender_id,
-            sender_name,
+            sender_name: _,
             key_epoch,
             timestamp,
             reply_to,
@@ -2124,14 +2238,13 @@ async fn handle_packet(
             nonce,
             signature,
             anonymous,
+            sender_identity,
         } => {
-            // `sender_name` is unauthenticated on relayed rooms — derive the display
-            // name from the authenticated peer identity plus the AAD-bound flag.
-            let display_name = if anonymous {
-                ANONYMOUS_DISPLAY_NAME.to_string()
-            } else {
-                sender.identity.username.clone()
-            };
+            if sender_id == state.identity.installation_id {
+                return Ok(());
+            }
+            // `sender_name` is unauthenticated — derive the display name from the
+            // authenticated author identity plus the AAD-bound anonymity flag.
             if room_id == GLOBAL_ROOM_ID {
                 if from != sender_id {
                     state.push_notice(
@@ -2143,6 +2256,11 @@ async fn handle_packet(
                     );
                     return Ok(());
                 }
+                let display_name = if anonymous {
+                    ANONYMOUS_DISPLAY_NAME.to_string()
+                } else {
+                    sender.identity.username.clone()
+                };
                 match open_global_message(
                     &state.identity,
                     &sender.identity,
@@ -2155,7 +2273,10 @@ async fn handle_packet(
                     &signature,
                     anonymous,
                 ) {
-                    Ok(content) => {
+                    Ok(raw_content) => {
+                        let Ok(content) = validate_text_message(&raw_content) else {
+                            return Ok(());
+                        };
                         if let Some(map) = state.room_typing.get_mut(&GLOBAL_ROOM_ID) {
                             map.remove(&sender_id);
                         }
@@ -2204,17 +2325,72 @@ async fn handle_packet(
             let Some(room) = state.rooms.get_room(room_id).cloned() else {
                 return Ok(());
             };
+            let is_host = room.is_host(state.identity.installation_id);
+            // Hosts only relay messages that came directly from their claimed author.
+            if is_host && from != sender_id {
+                state.push_notice("SEC", "Rejected spoofed relayed room message".to_string());
+                return Ok(());
+            }
+            if !room.members.iter().any(|m| m.peer_id == sender_id) {
+                state.push_notice("SEC", "Rejected room message from a non-member".to_string());
+                return Ok(());
+            }
+
+            // Resolve the author's Ed25519 identity: direct peer, or host-attached
+            // identity checked against our known peer key and the room member fingerprint.
+            let origin = if from == sender_id {
+                sender.identity.clone()
+            } else if let Some(mut ident) = sender_identity {
+                if ident.installation_id != sender_id {
+                    state.push_notice(
+                        "SEC",
+                        "Rejected relayed room message with mismatched author identity".to_string(),
+                    );
+                    return Ok(());
+                }
+                sanitize_remote_identity(&mut ident);
+                ident
+            } else {
+                state.push_notice(
+                    "SEC",
+                    "Rejected relayed room message without author identity".to_string(),
+                );
+                return Ok(());
+            };
+            if let Some(known) = state.peers.get(&sender_id) {
+                if known.identity.ed25519_public != origin.ed25519_public
+                    || known.identity.x25519_public != origin.x25519_public
+                {
+                    state.push_notice(
+                        "SEC",
+                        "Rejected room message with conflicting author key".to_string(),
+                    );
+                    return Ok(());
+                }
+            }
+            if let Some(member) = room.members.iter().find(|m| m.peer_id == sender_id) {
+                if member.fingerprint != origin.fingerprint() {
+                    state.push_notice(
+                        "SEC",
+                        "Rejected room message with author fingerprint mismatch".to_string(),
+                    );
+                    return Ok(());
+                }
+            }
+
+            let display_name = if anonymous {
+                ANONYMOUS_DISPLAY_NAME.to_string()
+            } else {
+                origin.username.clone()
+            };
+
             // Host relays to all other members before/while displaying.
-            if room.is_host(state.identity.installation_id) {
+            if is_host && from == sender_id {
                 let relay = Packet::RoomMessage {
                     room_id,
                     msg_id,
                     sender_id,
-                    sender_name: if anonymous {
-                        ANONYMOUS_DISPLAY_NAME.to_string()
-                    } else {
-                        sender_name.clone()
-                    },
+                    sender_name: display_name.clone(),
                     key_epoch,
                     timestamp,
                     reply_to,
@@ -2222,6 +2398,7 @@ async fn handle_packet(
                     nonce,
                     signature: signature.clone(),
                     anonymous,
+                    sender_identity: Some(origin.clone()),
                 };
                 for m in &room.members {
                     if m.peer_id != state.identity.installation_id && m.peer_id != from {
@@ -2234,10 +2411,10 @@ async fn handle_packet(
                     }
                 }
             }
-            let origin_peer = state.peers.get(&sender_id).map(|p| &p.identity);
-            if let Ok(content) = open_room_message(
+
+            if let Ok(raw_content) = open_room_message(
                 &room,
-                origin_peer,
+                &origin,
                 msg_id,
                 sender_id,
                 key_epoch,
@@ -2247,6 +2424,9 @@ async fn handle_packet(
                 &signature,
                 anonymous,
             ) {
+                let Ok(content) = validate_text_message(&raw_content) else {
+                    return Ok(());
+                };
                 if let Some(map) = state.room_typing.get_mut(&room_id) {
                     map.remove(&sender_id);
                 }
@@ -2373,10 +2553,14 @@ async fn handle_packet(
             resume_offset,
         } => {
             let is_sender = if let Some(t) = state.transfers.get_mut(transfer_id) {
-                t.state = TransferState::Active;
-                t.bytes_transferred = resume_offset;
-                let _ = state.storage.save_transfer(&t.to_stored());
-                t.direction == crate::transfer::TransferDirection::Send
+                if t.peer_id != from {
+                    false
+                } else {
+                    t.state = TransferState::Active;
+                    t.bytes_transferred = resume_offset;
+                    let _ = state.storage.save_transfer(&t.to_stored());
+                    t.direction == crate::transfer::TransferDirection::Send
+                }
             } else {
                 false
             };
@@ -2388,13 +2572,26 @@ async fn handle_packet(
             transfer_id,
             next_offset,
         } => {
-            send_next_file_chunk(state, transfer_id, from, next_offset, net_cmd).await;
+            let owned = state
+                .transfers
+                .get(transfer_id)
+                .is_some_and(|t| t.peer_id == from);
+            if owned {
+                send_next_file_chunk(state, transfer_id, from, next_offset, net_cmd).await;
+            }
         }
         Packet::FileChunk {
             transfer_id,
             offset,
             data_b64,
         } => {
+            if state
+                .transfers
+                .get(transfer_id)
+                .is_some_and(|t| t.peer_id != from)
+            {
+                return Ok(());
+            }
             match state
                 .transfers
                 .write_received_chunk(transfer_id, offset, &data_b64)
@@ -2443,7 +2640,7 @@ async fn handle_packet(
                             peer_id: from,
                             packet: Packet::FileError {
                                 transfer_id,
-                                message: e.to_string(),
+                                message: sanitize_remote_text(&e.to_string(), 256),
                             },
                         })
                         .await;
@@ -2452,6 +2649,9 @@ async fn handle_packet(
         }
         Packet::FilePause { transfer_id } => {
             if let Some(t) = state.transfers.get_mut(transfer_id) {
+                if t.peer_id != from {
+                    return Ok(());
+                }
                 t.state = TransferState::Paused;
                 let _ = state.storage.save_transfer(&t.to_stored());
             }
@@ -2461,9 +2661,13 @@ async fn handle_packet(
             offset,
         } => {
             let is_sender = if let Some(t) = state.transfers.get_mut(transfer_id) {
-                t.state = TransferState::Active;
-                let _ = state.storage.save_transfer(&t.to_stored());
-                t.direction == crate::transfer::TransferDirection::Send
+                if t.peer_id != from {
+                    false
+                } else {
+                    t.state = TransferState::Active;
+                    let _ = state.storage.save_transfer(&t.to_stored());
+                    t.direction == crate::transfer::TransferDirection::Send
+                }
             } else {
                 false
             };
@@ -2476,19 +2680,35 @@ async fn handle_packet(
             transfer_id,
             reason,
         } => {
-            if let Some(t) = state.transfers.cancel(transfer_id) {
-                let _ = state.storage.save_transfer(&t.to_stored());
-                state.push_notice("WARN", format!("Drop {} cancelled: {reason}", t.file_name));
+            let reason = sanitize_remote_text(&reason, 256);
+            let file_name = if let Some(t) = state.transfers.get_mut(transfer_id) {
+                if t.peer_id != from {
+                    None
+                } else {
+                    t.state = TransferState::Cancelled;
+                    let _ = state.storage.save_transfer(&t.to_stored());
+                    Some(t.file_name.clone())
+                }
+            } else {
+                None
+            };
+            if let Some(name) = file_name {
+                state.push_notice("WARN", format!("Drop {name} cancelled: {reason}"));
             }
         }
         Packet::FileReject {
             transfer_id,
             reason,
         } => {
+            let reason = sanitize_remote_text(&reason, 256);
             let file_name = if let Some(t) = state.transfers.get_mut(transfer_id) {
-                t.state = TransferState::Rejected;
-                let _ = state.storage.save_transfer(&t.to_stored());
-                Some(t.file_name.clone())
+                if t.peer_id != from {
+                    None
+                } else {
+                    t.state = TransferState::Rejected;
+                    let _ = state.storage.save_transfer(&t.to_stored());
+                    Some(t.file_name.clone())
+                }
             } else {
                 None
             };
@@ -2501,9 +2721,13 @@ async fn handle_packet(
             verified_sha256,
         } => {
             let outcome = if let Some(t) = state.transfers.get_mut(transfer_id) {
-                t.state = TransferState::Completed;
-                let _ = state.storage.save_transfer(&t.to_stored());
-                Some((t.file_name.clone(), t.sha256 == verified_sha256))
+                if t.peer_id != from {
+                    None
+                } else {
+                    t.state = TransferState::Completed;
+                    let _ = state.storage.save_transfer(&t.to_stored());
+                    Some((t.file_name.clone(), t.sha256 == verified_sha256))
+                }
             } else {
                 None
             };
@@ -2525,11 +2749,15 @@ async fn handle_packet(
             transfer_id,
             message,
         } => {
+            let message = sanitize_remote_text(&message, 256);
             if let Some(t) = state.transfers.get_mut(transfer_id) {
+                if t.peer_id != from {
+                    return Ok(());
+                }
                 t.state = TransferState::Failed;
                 let _ = state.storage.save_transfer(&t.to_stored());
+                state.push_notice("ERR", format!("Transfer failed: {message}"));
             }
-            state.push_notice("ERR", format!("Transfer failed: {message}"));
         }
         Packet::MessageEdit {
             room_id: Some(_), ..
@@ -2773,7 +3001,9 @@ mod tests {
 
         // Ctrl+A is the fallback where Alt/Option is unavailable (macOS, Termux).
         let ctrl_a = crossterm::event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
-        handle_key_event(&mut state, ctrl_a, &net_cmd).await.unwrap();
+        handle_key_event(&mut state, ctrl_a, &net_cmd)
+            .await
+            .unwrap();
         assert!(state.anonymous_mode);
         assert!(state.input.is_empty());
     }
@@ -3120,7 +3350,8 @@ mod tests {
     async fn rename_rolls_back_config_when_storage_save_fails() {
         let mut state = test_state();
         let (net_cmd, mut rx) = mpsc::channel(8);
-        let cfg_dir = std::env::temp_dir().join(format!("offcord-rename-rollback-{}", Uuid::new_v4()));
+        let cfg_dir =
+            std::env::temp_dir().join(format!("offcord-rename-rollback-{}", Uuid::new_v4()));
         let cfg_path = cfg_dir.join("config.toml");
         let original_username = state.config.profile.username.clone();
         state.config_save_path = Some(cfg_path.clone());
@@ -3181,14 +3412,17 @@ mod tests {
             .create_hosted_room(&state.identity, "lobby".into(), String::new(), false, None)
             .unwrap();
         let room_id = room.room_id;
-        state.rooms.get_mut(room_id).unwrap().members.push(
-            crate::protocol::RoomMemberInfo {
+        state
+            .rooms
+            .get_mut(room_id)
+            .unwrap()
+            .members
+            .push(crate::protocol::RoomMemberInfo {
                 peer_id: pid,
                 username: "OldName".into(),
                 role: "member".into(),
                 fingerprint: String::new(),
-            },
-        );
+            });
 
         apply_peer_profile_update(
             &mut state,
@@ -3203,12 +3437,22 @@ mod tests {
         assert_eq!(state.peers[&pid].identity.username, "NewName");
         assert_eq!(state.discovered[&pid].username, "NewName");
         assert_eq!(
-            state.storage.get_peer(pid).unwrap().unwrap().identity.username,
+            state
+                .storage
+                .get_peer(pid)
+                .unwrap()
+                .unwrap()
+                .identity
+                .username,
             "NewName"
         );
-        assert!(state.rooms.get_room(room_id).unwrap().members.iter().any(|m| {
-            m.peer_id == pid && m.username == "NewName"
-        }));
+        assert!(state
+            .rooms
+            .get_room(room_id)
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| { m.peer_id == pid && m.username == "NewName" }));
         match rx.try_recv() {
             Ok(NetworkCommand::SendPacket {
                 packet: Packet::RoomMemberSync { members, .. },

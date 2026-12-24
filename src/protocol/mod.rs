@@ -6,7 +6,9 @@ use uuid::Uuid;
 
 use crate::identity::PeerIdentity;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+/// v2 binds the TLS certificate hash to the Ed25519 handshake, negotiates an
+/// ephemeral X25519 session key, and encrypts every post-handshake frame.
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MDNS_SERVICE_TYPE: &str = "_offcord._tcp.local.";
 pub const DISCOVERY_MAGIC: &str = "OFFCORD_DISCOVER_V1";
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
@@ -152,6 +154,8 @@ pub enum Packet {
     },
     MessageDelete {
         msg_id: Uuid,
+        /// Installation ID of the original message author; must equal the sender.
+        author_id: Uuid,
         room_id: Option<Uuid>,
         timestamp: DateTime<Utc>,
         signature: Vec<u8>,
@@ -226,6 +230,11 @@ pub enum Packet {
         /// When true, display the sender as "Anonymous" (bound into the AEAD AAD).
         #[serde(default)]
         anonymous: bool,
+        /// Authenticated author identity attached by a relay host so recipients can
+        /// verify the Ed25519 signature even when they are not directly connected to
+        /// the author. Checked against the room's member fingerprint before use.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_identity: Option<crate::identity::PeerIdentity>,
     },
     RoomClosed {
         room_id: Uuid,
@@ -330,6 +339,15 @@ pub fn decode_frame(bytes: &[u8], max_bytes: usize) -> Result<WireFrame> {
     Ok(frame)
 }
 
+/// AEAD-protected post-handshake frame. `seq` is bound into the session AEAD AAD
+/// and must increment by exactly one for every frame on a connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedFrame {
+    pub seq: u64,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+}
+
 /// Write a length-prefixed frame to an async stream.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -342,12 +360,12 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(buf.len())
 }
 
-/// Read a single length-prefixed frame from an async stream.
-/// Properly handles partial TCP reads and rejects oversized frames.
-pub async fn read_frame<R: AsyncRead + Unpin>(
+/// Read the raw length-prefixed payload of one frame (before JSON/crypto decoding),
+/// so rate limits and traffic counters can see real byte counts.
+pub async fn read_raw_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
-) -> Result<Option<WireFrame>> {
+) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -370,8 +388,69 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         .read_exact(&mut payload)
         .await
         .context("failed to read frame payload")?;
+    Ok(Some(payload))
+}
+
+/// Read a single length-prefixed frame from an async stream, returning the frame
+/// and the exact number of wire bytes consumed.
+pub async fn read_frame_with_size<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<(WireFrame, usize)>> {
+    let Some(payload) = read_raw_frame(reader, max_bytes).await? else {
+        return Ok(None);
+    };
+    let total = 4 + payload.len();
     let frame = decode_frame(&payload, max_bytes)?;
-    Ok(Some(frame))
+    Ok(Some((frame, total)))
+}
+
+/// Read a single length-prefixed frame from an async stream.
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<WireFrame>> {
+    Ok(read_frame_with_size(reader, max_bytes)
+        .await?
+        .map(|(frame, _)| frame))
+}
+
+/// Write one AEAD-encrypted post-handshake frame.
+pub async fn write_encrypted_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &EncryptedFrame,
+    max_bytes: usize,
+) -> Result<usize> {
+    let payload = serde_json::to_vec(frame).context("failed to serialize encrypted frame")?;
+    if payload.len() > max_bytes {
+        bail!("encrypted frame exceeds max size");
+    }
+    let mut buf = Vec::with_capacity(4 + payload.len());
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&payload);
+    writer
+        .write_all(&buf)
+        .await
+        .context("encrypted frame write failed")?;
+    writer
+        .flush()
+        .await
+        .context("encrypted frame flush failed")?;
+    Ok(buf.len())
+}
+
+/// Read one AEAD-encrypted post-handshake frame and its exact wire byte count.
+pub async fn read_encrypted_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<(EncryptedFrame, usize)>> {
+    let Some(payload) = read_raw_frame(reader, max_bytes).await? else {
+        return Ok(None);
+    };
+    let total = 4 + payload.len();
+    let frame: EncryptedFrame =
+        serde_json::from_slice(&payload).context("malformed encrypted frame")?;
+    Ok(Some((frame, total)))
 }
 
 #[cfg(test)]

@@ -1217,6 +1217,21 @@ fn load_or_create_storage_key(
             let mut key = Zeroizing::new([0u8; 32]);
             key.copy_from_slice(&raw);
             return Ok(key);
+        } else if env.mode == "dpapi" {
+            #[cfg(windows)]
+            {
+                let raw = dpapi_unwrap(&env.wrapped_key_b64)?;
+                if raw.len() != 32 {
+                    bail!("corrupted DPAPI-wrapped storage key");
+                }
+                let mut key = Zeroizing::new([0u8; 32]);
+                key.copy_from_slice(&raw);
+                return Ok(key);
+            }
+            #[cfg(not(windows))]
+            {
+                bail!("DPAPI-wrapped storage key is only supported on Windows");
+            }
         } else {
             let raw = B64
                 .decode(&env.wrapped_key_b64)
@@ -1243,13 +1258,9 @@ fn load_or_create_storage_key(
             wrapped_key_b64: ct,
         }
     } else {
-        // OS-permission-protected (0600) device key for zero-friction first launch.
-        StorageKeyEnvelope {
-            mode: "device_key".to_string(),
-            salt_b64: String::new(),
-            nonce_b64: String::new(),
-            wrapped_key_b64: B64.encode(master.as_slice()),
-        }
+        // Wrap the device key with the OS user credential where available; on Unix
+        // the DB file itself is 0600 and the key is permission-protected as before.
+        default_device_key_envelope(master.as_slice())?
     };
 
     let json = serde_json::to_string(&env)?;
@@ -1262,10 +1273,150 @@ fn load_or_create_storage_key(
 
 #[derive(Serialize, Deserialize)]
 struct StorageKeyEnvelope {
-    mode: String, // "argon2id" or "device_key"
+    mode: String, // "argon2id", "dpapi" (Windows), or "device_key" (Unix)
     salt_b64: String,
     nonce_b64: String,
     wrapped_key_b64: String,
+}
+
+#[cfg(windows)]
+fn default_device_key_envelope(master: &[u8]) -> Result<StorageKeyEnvelope> {
+    Ok(StorageKeyEnvelope {
+        mode: "dpapi".to_string(),
+        salt_b64: String::new(),
+        nonce_b64: String::new(),
+        wrapped_key_b64: dpapi_wrap(master)?,
+    })
+}
+
+#[cfg(not(windows))]
+fn default_device_key_envelope(master: &[u8]) -> Result<StorageKeyEnvelope> {
+    Ok(StorageKeyEnvelope {
+        mode: "device_key".to_string(),
+        salt_b64: String::new(),
+        nonce_b64: String::new(),
+        wrapped_key_b64: B64.encode(master),
+    })
+}
+
+/// DPAPI (CryptProtectData / CryptUnprotectData) wraps the default local storage
+/// key under the current Windows user account, so another local user copying the
+/// SQLite file cannot decrypt stored messages.
+#[cfg(windows)]
+mod win_dpapi {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    use anyhow::{bail, Context, Result};
+    use zeroize::Zeroizing;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            p_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            p_sz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            p_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn wrap(data: &[u8]) -> Result<String> {
+        let input = DataBlob {
+            cb_data: data.len() as u32,
+            pb_data: data.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null_mut(),
+                null_mut(),
+                0,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            bail!("Windows DPAPI CryptProtectData failed");
+        }
+        let bytes = Zeroizing::new(unsafe {
+            std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec()
+        });
+        unsafe {
+            LocalFree(output.pb_data as *mut c_void);
+        }
+        Ok(super::B64.encode(bytes.as_slice()))
+    }
+
+    pub fn unwrap_b64(encoded: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let bytes = Zeroizing::new(super::B64.decode(encoded).context("invalid DPAPI blob")?);
+        let input = DataBlob {
+            cb_data: bytes.len() as u32,
+            pb_data: bytes.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null_mut(),
+                null_mut(),
+                0,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            bail!("Windows DPAPI CryptUnprotectData failed");
+        }
+        let plain = Zeroizing::new(unsafe {
+            std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec()
+        });
+        unsafe {
+            LocalFree(output.pb_data as *mut c_void);
+        }
+        Ok(plain)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_wrap(data: &[u8]) -> Result<String> {
+    win_dpapi::wrap(data)
+}
+
+#[cfg(windows)]
+fn dpapi_unwrap(encoded: &str) -> Result<Zeroizing<Vec<u8>>> {
+    win_dpapi::unwrap_b64(encoded)
 }
 
 fn run_migrations(conn: &Connection) -> Result<()> {
@@ -1326,11 +1477,14 @@ fn run_migrations(conn: &Connection) -> Result<()> {
                 description TEXT NOT NULL DEFAULT '',
                 ed25519_public BLOB NOT NULL,
                 x25519_public BLOB NOT NULL,
-                fingerprint TEXT NOT NULL UNIQUE,
+                fingerprint TEXT NOT NULL,
                 trust_state TEXT NOT NULL DEFAULT 'approved',
                 last_addr TEXT,
                 last_seen TEXT NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_peers_fingerprint
+                ON peers(fingerprint);
 
             CREATE TABLE IF NOT EXISTS blocked_peers (
                 peer_id TEXT PRIMARY KEY,
@@ -1424,11 +1578,57 @@ fn run_migrations(conn: &Connection) -> Result<()> {
 
     if current < 2 {
         // Password-protected file drops: store the Argon2id hash of the view password.
-        conn.execute_batch("ALTER TABLE file_transfers ADD COLUMN password_hash TEXT;")?;
-        conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+        let tx = conn.unchecked_transaction()?;
+        let has_column: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info(file_transfers)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .any(|name| name == "password_hash")
+        };
+        if !has_column {
+            tx.execute_batch("ALTER TABLE file_transfers ADD COLUMN password_hash TEXT;")?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
             params![Utc::now().to_rfc3339()],
         )?;
+        tx.commit()?;
+    }
+
+    if current < 3 {
+        // Remove the UNIQUE constraint on peers.fingerprint: an attacker could squat a
+        // known peer's fingerprint under a different UUID and cause legitimate peers'
+        // upserts to fail. Identity pinning is enforced by peer_id + Ed25519 key instead.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE peers RENAME TO peers_v1;
+             CREATE TABLE peers (
+                 peer_id TEXT PRIMARY KEY,
+                 username TEXT NOT NULL,
+                 device_name TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'Offline',
+                 description TEXT NOT NULL DEFAULT '',
+                 ed25519_public BLOB NOT NULL,
+                 x25519_public BLOB NOT NULL,
+                 fingerprint TEXT NOT NULL,
+                 trust_state TEXT NOT NULL DEFAULT 'approved',
+                 last_addr TEXT,
+                 last_seen TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_peers_fingerprint ON peers(fingerprint);
+             INSERT OR IGNORE INTO peers
+                 SELECT peer_id, username, device_name, status, description,
+                        ed25519_public, x25519_public, fingerprint, trust_state,
+                        last_addr, last_seen
+                 FROM peers_v1;
+             DROP TABLE peers_v1;",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            params![Utc::now().to_rfc3339()],
+        )?;
+        tx.commit()?;
     }
 
     Ok(())

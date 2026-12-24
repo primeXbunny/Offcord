@@ -317,6 +317,7 @@ pub fn render_normal(frame: &mut Frame<'_>, state: &AppState) {
 
     match state.overlay {
         OverlayView::Help => render_help_overlay(frame, area),
+        OverlayView::Developers => render_developers_overlay(frame, area),
         OverlayView::Settings => render_settings_overlay(frame, area, state),
         OverlayView::Update => crate::ui::update_modal::render_update_modal(frame, area, state),
         OverlayView::ConnectRequest => render_connect_request_overlay(frame, area, state),
@@ -1089,6 +1090,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /ping USER        Measure live peer RTT"),
         Line::from("  /me               Show your device identity & fingerprint"),
         Line::from("  /rename NAME      Change your username (must be unique)"),
+        Line::from("  /about            Show Offcord about & developers"),
         Line::from("  /settings         Show current settings"),
         Line::from("  /update           Check PyPI/GitHub & auto-update Offcord"),
         Line::from("  /phoenix [THEME]  Enter Phoenix (monitor|file_manager|network|editor)"),
@@ -1104,6 +1106,83 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
             .block(
                 Block::default()
                     .title(" HELP ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ACCENT))
+                    .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),
+            )
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn render_developers_overlay(frame: &mut Frame<'_>, area: Rect) {
+    let popup = centered_rect(68, 52, area);
+    frame.render_widget(Clear, popup);
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "   ___  _____ _____ ____ ___  ____  ____  ",
+            Style::default().fg(ACCENT),
+        )),
+        Line::from(Span::styled(
+            "  / _ \\|  ___|  ___/ ___/ _ \\|  _ \\|  _ \\ ",
+            Style::default().fg(ACCENT),
+        )),
+        Line::from(Span::styled(
+            " | | | | |_  | |_ | |  | | | | |_) | | | |",
+            Style::default().fg(ACCENT),
+        )),
+        Line::from(Span::styled(
+            " | |_| |  _| |  _|| |__| |_| |  _ <| |_| |",
+            Style::default().fg(ACCENT),
+        )),
+        Line::from(Span::styled(
+            "  \\___/|_|   |_|   \\____\\___/|_| \\_\\____/ ",
+            Style::default().fg(ACCENT),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Local-first encrypted chat for your LAN.",
+            Style::default().fg(MUTED),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Developers",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  lixdroid-404", Style::default().fg(GREEN)),
+            Span::styled("   ", Style::default().fg(MUTED)),
+            Span::styled(
+                "https://github.com/lixdroid-404",
+                Style::default().fg(ACCENT),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  primeXbunny ", Style::default().fg(GREEN)),
+            Span::styled("   ", Style::default().fg(MUTED)),
+            Span::styled(
+                "https://github.com/primeXbunny",
+                Style::default().fg(ACCENT),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  No cloud. No accounts. Just peers.",
+            Style::default().fg(MUTED),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Esc to close",
+            Style::default().fg(MUTED),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" About ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(ACCENT))
                     .style(Style::default().bg(SIDEBAR_BG).fg(TEXT)),

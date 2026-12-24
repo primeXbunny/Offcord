@@ -32,7 +32,7 @@ if-addrs = "0.13"
 
 # Cryptography (established, audited libraries only)
 ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8"] }
-x25519-dalek = { version = "2.0", features = ["static_secrets", "getrandom"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "getrandom", "zeroize"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
@@ -58,7 +58,6 @@ directories = "5.0"
 
 # Errors & Logging
 anyhow = "1.0"
-thiserror = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

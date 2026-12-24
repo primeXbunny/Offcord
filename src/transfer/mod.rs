@@ -217,14 +217,29 @@ impl TransferManager {
             );
         }
         let safe_name = sanitize_filename(raw_file_name)?;
+        let sha256 = sha256.trim().to_lowercase();
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("invalid SHA-256 digest in file offer");
         }
+        if let Some(existing) = self.transfers.get(&transfer_id) {
+            let same = existing.peer_id == peer_id
+                && existing.direction == TransferDirection::Receive
+                && existing.sha256 == sha256
+                && existing.file_size == file_size;
+            if same {
+                return Ok(existing.clone());
+            }
+            bail!("conflicting transfer id");
+        }
         fs::create_dir_all(&self.download_dir)?;
         let final_path = safe_unique_destination(&self.download_dir, &safe_name)?;
-        let part_path = self
-            .download_dir
-            .join(format!(".{}.offcord.part", transfer_id.simple()));
+        // Stable, safe temp name not derived from the remote filename.
+        let sha_prefix = &sha256[..16];
+        let part_path = self.download_dir.join(format!(
+            ".offcord-{}-{}-{sha_prefix}.part",
+            peer_id.simple(),
+            transfer_id.simple()
+        ));
 
         // Check existing partial file for honest resume support.
         let existing_len = part_path
@@ -243,7 +258,7 @@ impl TransferManager {
             file_size,
             chunk_size: chunk_size.clamp(1024, 128 * 1024),
             bytes_transferred: existing_len,
-            sha256: sha256.to_lowercase(),
+            sha256,
             state: TransferState::WaitingApproval,
             started_at: Instant::now(),
             speed_bps: 0.0,
@@ -324,6 +339,7 @@ impl TransferManager {
             .create(true)
             .write(true)
             .read(true)
+            .truncate(offset == 0)
             .open(&part)?;
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(&bytes)?;

@@ -20,17 +20,33 @@ impl RateLimiter {
     }
 
     pub fn allow(&mut self) -> bool {
+        self.allow_cost(1.0)
+    }
+
+    /// Consume `cost` tokens at once (used to rate-limit raw frame bytes before parsing).
+    pub fn allow_cost(&mut self, cost: f64) -> bool {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
         self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        if self.tokens >= cost {
+            self.tokens -= cost;
             true
         } else {
             false
         }
     }
+}
+
+/// Sanitize an untrusted remote string for terminal display: strips all control
+/// characters (including ANSI escape bytes) and bounds the character count.
+pub fn sanitize_remote_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Validate a room name (lowercase/ASCII/Unicode safe, no control chars, bounded length).
@@ -77,7 +93,7 @@ mod tests {
                 allowed += 1;
             }
         }
-        assert!(allowed >= 10 && allowed <= 16);
+        assert!((10..=16).contains(&allowed));
     }
 
     #[test]

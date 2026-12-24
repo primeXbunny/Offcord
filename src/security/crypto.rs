@@ -18,7 +18,9 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 use zeroize::Zeroizing;
 
 const PAIRWISE_INFO: &[u8] = b"offcord-v1-pairwise-e2ee-key";
-const HANDSHAKE_DOMAIN: &[u8] = b"offcord-v1-handshake-auth";
+const SESSION_INFO: &[u8] = b"offcord-v2-session-key";
+const SESSION_FRAME_DOMAIN: &[u8] = b"offcord-v2-session-frame";
+const HANDSHAKE_DOMAIN: &[u8] = b"offcord-v2-handshake-auth";
 const DM_SIG_DOMAIN: &[u8] = b"offcord-v1-dm-signature";
 const EDIT_SIG_DOMAIN: &[u8] = b"offcord-v1-edit-signature";
 const DELETE_SIG_DOMAIN: &[u8] = b"offcord-v1-delete-signature";
@@ -134,33 +136,141 @@ pub fn verify_password_argon2(password: &str, phc_hash: &str) -> bool {
         .is_ok()
 }
 
+/// Derive a per-connection session key with forward secrecy by mixing static-static,
+/// ephemeral-ephemeral, and both cross X25519 Diffie-Hellman secrets into HKDF-SHA256.
+/// Compromise of long-term static keys later cannot decrypt recorded sessions because
+/// ephemeral secrets are erased immediately after the handshake.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_session_key(
+    my_static_secret: &X25519Secret,
+    my_static_pub: &[u8; 32],
+    my_eph_secret: &X25519Secret,
+    my_eph_pub: &[u8; 32],
+    peer_static_pub: &[u8; 32],
+    peer_eph_pub: &[u8; 32],
+    is_initiator: bool,
+    initiator_id: Uuid,
+    responder_id: Uuid,
+    tls_cert_hash: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>> {
+    fn dh(secret: &X25519Secret, peer_pub: &[u8; 32]) -> Result<[u8; 32]> {
+        let shared = secret.diffie_hellman(&X25519PublicKey::from(*peer_pub));
+        if shared.as_bytes().iter().all(|&b| b == 0) {
+            bail!("invalid X25519 shared secret (low-order public key)");
+        }
+        Ok(*shared.as_bytes())
+    }
+
+    let ss_ss = dh(my_static_secret, peer_static_pub)?;
+    let ss_ee = dh(my_eph_secret, peer_eph_pub)?;
+    // Canonical order: se = DH(initiator_static, responder_eph), es = DH(initiator_eph, responder_static).
+    let (ss_se, ss_es) = if is_initiator {
+        (
+            dh(my_static_secret, peer_eph_pub)?,
+            dh(my_eph_secret, peer_static_pub)?,
+        )
+    } else {
+        (
+            dh(my_eph_secret, peer_static_pub)?,
+            dh(my_static_secret, peer_eph_pub)?,
+        )
+    };
+
+    let (init_eph, resp_eph, init_static, resp_static) = if is_initiator {
+        (*my_eph_pub, *peer_eph_pub, *my_static_pub, *peer_static_pub)
+    } else {
+        (*peer_eph_pub, *my_eph_pub, *peer_static_pub, *my_static_pub)
+    };
+
+    let mut salt = Vec::with_capacity(32 * 5);
+    salt.extend_from_slice(tls_cert_hash);
+    salt.extend_from_slice(&init_eph);
+    salt.extend_from_slice(&resp_eph);
+    salt.extend_from_slice(&init_static);
+    salt.extend_from_slice(&resp_static);
+
+    let ikm = Zeroizing::new({
+        let mut buf = Vec::with_capacity(32 * 4);
+        buf.extend_from_slice(&ss_ss);
+        buf.extend_from_slice(&ss_ee);
+        buf.extend_from_slice(&ss_se);
+        buf.extend_from_slice(&ss_es);
+        buf
+    });
+
+    let mut info = Vec::with_capacity(SESSION_INFO.len() + 32);
+    info.extend_from_slice(SESSION_INFO);
+    info.extend_from_slice(initiator_id.as_bytes());
+    info.extend_from_slice(responder_id.as_bytes());
+
+    let hk = Hkdf::<Sha256>::new(Some(&salt), ikm.as_slice());
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, okm.as_mut())
+        .map_err(|_| anyhow::anyhow!("HKDF expand failed"))?;
+    Ok(okm)
+}
+
+/// AEAD-encrypt one post-handshake session frame. `seq` is included in AAD to
+/// prevent replay and reordering of encrypted packets on the connection.
+pub fn seal_session_frame(
+    key: &[u8; 32],
+    seq: u64,
+    plaintext: &[u8],
+) -> Result<(String, [u8; 12])> {
+    let mut aad = Vec::with_capacity(SESSION_FRAME_DOMAIN.len() + 8);
+    aad.extend_from_slice(SESSION_FRAME_DOMAIN);
+    aad.extend_from_slice(&seq.to_be_bytes());
+    aead_encrypt(key, plaintext, &aad)
+}
+
+pub fn open_session_frame(
+    key: &[u8; 32],
+    seq: u64,
+    ciphertext_b64: &str,
+    nonce: &[u8; 12],
+) -> Result<Vec<u8>> {
+    let mut aad = Vec::with_capacity(SESSION_FRAME_DOMAIN.len() + 8);
+    aad.extend_from_slice(SESSION_FRAME_DOMAIN);
+    aad.extend_from_slice(&seq.to_be_bytes());
+    aead_decrypt(key, ciphertext_b64, nonce, &aad)
+}
+
 pub fn sign_handshake_transcript(
     signing_key: &SigningKey,
     peer_nonce: &[u8; 32],
     my_nonce: &[u8; 32],
     my_ephemeral_x25519: &[u8; 32],
+    my_static_x25519: &[u8; 32],
+    tls_cert_hash: &[u8; 32],
 ) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(HANDSHAKE_DOMAIN.len() + 96);
+    let mut msg = Vec::with_capacity(HANDSHAKE_DOMAIN.len() + 160);
     msg.extend_from_slice(HANDSHAKE_DOMAIN);
     msg.extend_from_slice(peer_nonce);
     msg.extend_from_slice(my_nonce);
     msg.extend_from_slice(my_ephemeral_x25519);
+    msg.extend_from_slice(my_static_x25519);
+    msg.extend_from_slice(tls_cert_hash);
     signing_key.sign(&msg).to_bytes().to_vec()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn verify_handshake_transcript(
     verifying_key: &VerifyingKey,
     my_nonce: &[u8; 32],
     peer_nonce: &[u8; 32],
     peer_ephemeral_x25519: &[u8; 32],
+    peer_static_x25519: &[u8; 32],
+    tls_cert_hash: &[u8; 32],
     signature_bytes: &[u8],
 ) -> Result<()> {
     let sig = Signature::from_slice(signature_bytes).context("invalid signature length")?;
-    let mut msg = Vec::with_capacity(HANDSHAKE_DOMAIN.len() + 96);
+    let mut msg = Vec::with_capacity(HANDSHAKE_DOMAIN.len() + 160);
     msg.extend_from_slice(HANDSHAKE_DOMAIN);
     msg.extend_from_slice(my_nonce);
     msg.extend_from_slice(peer_nonce);
     msg.extend_from_slice(peer_ephemeral_x25519);
+    msg.extend_from_slice(peer_static_x25519);
+    msg.extend_from_slice(tls_cert_hash);
     verifying_key
         .verify(&msg, &sig)
         .context("handshake Ed25519 signature verification failed")
@@ -312,12 +422,14 @@ pub fn verify_message_edit(
 pub fn sign_message_delete(
     signing_key: &SigningKey,
     msg_id: Uuid,
+    author_id: Uuid,
     room_id: Option<Uuid>,
     timestamp: DateTime<Utc>,
 ) -> Vec<u8> {
     let mut msg = Vec::new();
     msg.extend_from_slice(DELETE_SIG_DOMAIN);
     msg.extend_from_slice(msg_id.as_bytes());
+    msg.extend_from_slice(author_id.as_bytes());
     if let Some(r) = room_id {
         msg.push(1);
         msg.extend_from_slice(r.as_bytes());
@@ -331,6 +443,7 @@ pub fn sign_message_delete(
 pub fn verify_message_delete(
     verifying_key: &VerifyingKey,
     msg_id: Uuid,
+    author_id: Uuid,
     room_id: Option<Uuid>,
     timestamp: DateTime<Utc>,
     signature_bytes: &[u8],
@@ -339,6 +452,7 @@ pub fn verify_message_delete(
     let mut msg = Vec::new();
     msg.extend_from_slice(DELETE_SIG_DOMAIN);
     msg.extend_from_slice(msg_id.as_bytes());
+    msg.extend_from_slice(author_id.as_bytes());
     if let Some(r) = room_id {
         msg.push(1);
         msg.extend_from_slice(r.as_bytes());
@@ -430,16 +544,90 @@ mod tests {
         let n_a = generate_random_bytes::<32>();
         let n_b = generate_random_bytes::<32>();
         let eph = generate_random_bytes::<32>();
+        let cert_hash = generate_random_bytes::<32>();
 
-        let sig = sign_handshake_transcript(&bob.signing_key, &n_a, &n_b, &eph);
-        assert!(
-            verify_handshake_transcript(&bob.to_public().verifying_key().unwrap(), &n_a, &n_b, &eph, &sig)
-                .is_ok()
+        let static_b = bob.x25519_public_bytes();
+        let sig =
+            sign_handshake_transcript(&bob.signing_key, &n_a, &n_b, &eph, &static_b, &cert_hash);
+        assert!(verify_handshake_transcript(
+            &bob.to_public().verifying_key().unwrap(),
+            &n_a,
+            &n_b,
+            &eph,
+            &static_b,
+            &cert_hash,
+            &sig
+        )
+        .is_ok());
+        assert!(verify_handshake_transcript(
+            &bob.to_public().verifying_key().unwrap(),
+            &n_a,
+            &n_b,
+            &eph,
+            &static_b,
+            &generate_random_bytes::<32>(),
+            &sig
+        )
+        .is_err());
+        assert!(verify_handshake_transcript(
+            &bob.to_public().verifying_key().unwrap(),
+            &n_a,
+            &n_b,
+            &eph,
+            &alice.x25519_public_bytes(),
+            &cert_hash,
+            &sig
+        )
+        .is_err());
+        assert!(verify_handshake_transcript(
+            &alice.to_public().verifying_key().unwrap(),
+            &n_a,
+            &n_b,
+            &eph,
+            &static_b,
+            &cert_hash,
+            &sig
+        )
+        .is_err());
+
+        // Ephemeral session key agrees from both sides and provides forward secrecy.
+        let a_eph = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let b_eph = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let a_eph_pub = x25519_dalek::PublicKey::from(&a_eph).to_bytes();
+        let b_eph_pub = x25519_dalek::PublicKey::from(&b_eph).to_bytes();
+        let k_a = derive_session_key(
+            &alice.x25519_secret(),
+            &alice.x25519_public_bytes(),
+            &a_eph,
+            &a_eph_pub,
+            &bob.x25519_public_bytes(),
+            &b_eph_pub,
+            true,
+            alice.installation_id,
+            bob.installation_id,
+            &cert_hash,
+        )
+        .unwrap();
+        let k_b = derive_session_key(
+            &bob.x25519_secret(),
+            &bob.x25519_public_bytes(),
+            &b_eph,
+            &b_eph_pub,
+            &alice.x25519_public_bytes(),
+            &a_eph_pub,
+            false,
+            alice.installation_id,
+            bob.installation_id,
+            &cert_hash,
+        )
+        .unwrap();
+        assert_eq!(*k_a, *k_b);
+        let (ct, nonce) = seal_session_frame(&k_a, 7, b"session payload").unwrap();
+        assert_eq!(
+            open_session_frame(&k_b, 7, &ct, &nonce).unwrap(),
+            b"session payload"
         );
-        assert!(
-            verify_handshake_transcript(&alice.to_public().verifying_key().unwrap(), &n_a, &n_b, &eph, &sig)
-                .is_err()
-        );
+        assert!(open_session_frame(&k_b, 8, &ct, &nonce).is_err());
 
         let msg_id = Uuid::new_v4();
         let now = Utc::now();

@@ -2,6 +2,7 @@ use std::sync::{Arc, Once};
 
 use anyhow::{Context, Result};
 use rcgen::generate_simple_self_signed;
+use sha2::{Digest, Sha256};
 // `ring` is intentionally used so Offcord builds offline/without CMake.
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
@@ -49,16 +50,28 @@ fn generate_self_signed_cert(
     Ok((vec![cert_der], key_der))
 }
 
-pub fn build_server_config(device_name: &str) -> Result<Arc<ServerConfig>> {
+/// SHA-256 of a DER-encoded X.509 certificate. Bound into the Ed25519 handshake
+/// transcript so a self-signed TLS server certificate cannot be swapped by an
+/// active LAN MITM (the custom verifier accepts self-signed certs by design).
+pub fn cert_der_hash(cert: &CertificateDer<'_>) -> [u8; 32] {
+    let digest = Sha256::digest(cert.as_ref());
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&digest);
+    hash
+}
+
+/// Returns the TLS server config together with the SHA-256 hash of its certificate.
+pub fn build_server_config(device_name: &str) -> Result<(Arc<ServerConfig>, [u8; 32])> {
     ensure_tls_provider();
     let (certs, key) = generate_self_signed_cert(device_name)?;
+    let cert_hash = cert_der_hash(&certs[0]);
     let cfg = ServerConfig::builder_with_provider(Arc::new(provider()))
         .with_safe_default_protocol_versions()
         .context("failed to configure TLS protocol versions")?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("failed to build rustls ServerConfig")?;
-    Ok(Arc::new(cfg))
+    Ok((Arc::new(cfg), cert_hash))
 }
 
 pub fn build_client_config() -> Result<Arc<ClientConfig>> {

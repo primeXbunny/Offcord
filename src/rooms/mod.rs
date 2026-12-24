@@ -18,6 +18,7 @@ use crate::storage::StoredRoom;
 /// connected peer so there is no host single-point-of-failure and no shared key.
 pub const GLOBAL_ROOM_ID: Uuid = Uuid::from_u128(0x0ffc_04d0_0000_4000_8000_0000_0000_0001);
 pub const GLOBAL_ROOM_NAME: &str = "global";
+const ROOM_AAD_DOMAIN: &[u8] = b"offcord-v2-room-msg-aad";
 
 /// Storage/replication boundary trait designed so a future distributed CRDT/gossip
 /// room engine can drop in without rewriting the messaging or UI layers.
@@ -305,7 +306,13 @@ pub fn seal_room_message(
     reply_to: Option<Uuid>,
     anonymous: bool,
 ) -> Result<Packet> {
-    let aad = room_aad(room.room_id, msg_id, room.key_epoch, anonymous);
+    let aad = room_aad(
+        room.room_id,
+        msg_id,
+        local.installation_id,
+        room.key_epoch,
+        anonymous,
+    );
     let (ciphertext_b64, nonce) = aead_encrypt(&room.room_key, plaintext.as_bytes(), &aad)?;
     let signature = sign_room_message(
         &local.signing_key,
@@ -334,13 +341,17 @@ pub fn seal_room_message(
         nonce,
         signature,
         anonymous,
+        sender_identity: None,
     })
 }
 
+/// Verify the Ed25519 signature against the authenticated sender identity and decrypt.
+/// `sender` must be the installation that authored the message (not an untrusted relay),
+/// so relayed room messages cannot be attributed to the relay host.
 #[allow(clippy::too_many_arguments)]
 pub fn open_room_message(
     room: &RoomState,
-    sender_opt: Option<&PeerIdentity>,
+    sender: &PeerIdentity,
     msg_id: Uuid,
     sender_id: Uuid,
     key_epoch: u32,
@@ -350,29 +361,32 @@ pub fn open_room_message(
     signature: &[u8],
     anonymous: bool,
 ) -> Result<String> {
-    if let Some(sender) = sender_opt {
-        let vk = sender.verifying_key()?;
-        verify_room_message(
-            &vk,
-            room.room_id,
-            msg_id,
-            sender_id,
-            key_epoch,
-            timestamp,
-            nonce,
-            ciphertext_b64,
-            signature,
-        )?;
+    if sender.installation_id != sender_id {
+        bail!("room message sender ID does not match authenticated peer");
     }
-    let aad = room_aad(room.room_id, msg_id, key_epoch, anonymous);
+    let vk = sender.verifying_key()?;
+    verify_room_message(
+        &vk,
+        room.room_id,
+        msg_id,
+        sender_id,
+        key_epoch,
+        timestamp,
+        nonce,
+        ciphertext_b64,
+        signature,
+    )?;
+    let aad = room_aad(room.room_id, msg_id, sender_id, key_epoch, anonymous);
     let pt = aead_decrypt(&room.room_key, ciphertext_b64, nonce, &aad)?;
     String::from_utf8(pt).context("invalid UTF-8 in room message")
 }
 
-fn room_aad(room_id: Uuid, msg_id: Uuid, epoch: u32, anonymous: bool) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(37);
+fn room_aad(room_id: Uuid, msg_id: Uuid, sender_id: Uuid, epoch: u32, anonymous: bool) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(ROOM_AAD_DOMAIN.len() + 53);
+    aad.extend_from_slice(ROOM_AAD_DOMAIN);
     aad.extend_from_slice(room_id.as_bytes());
     aad.extend_from_slice(msg_id.as_bytes());
+    aad.extend_from_slice(sender_id.as_bytes());
     aad.extend_from_slice(&epoch.to_be_bytes());
     aad.push(u8::from(anonymous));
     aad
@@ -427,6 +441,7 @@ pub fn seal_global_message(
         nonce,
         signature,
         anonymous,
+        sender_identity: None,
     })
 }
 
@@ -665,7 +680,7 @@ mod tests {
         assert_eq!(
             open_room_message(
                 &room_state,
-                Some(&bob.to_public()),
+                &bob.to_public(),
                 mid,
                 sender_id,
                 key_epoch,
@@ -681,7 +696,7 @@ mod tests {
         // Stripping the anonymous flag must fail AEAD verification.
         assert!(open_room_message(
             &room_state,
-            Some(&bob.to_public()),
+            &bob.to_public(),
             mid,
             sender_id,
             key_epoch,
@@ -690,6 +705,20 @@ mod tests {
             &nonce,
             &signature,
             false,
+        )
+        .is_err());
+        // A relay host cannot spoof authorship: signature must verify against the author.
+        assert!(open_room_message(
+            &room_state,
+            &host.to_public(),
+            mid,
+            sender_id,
+            key_epoch,
+            timestamp,
+            &ciphertext_b64,
+            &nonce,
+            &signature,
+            anonymous,
         )
         .is_err());
     }

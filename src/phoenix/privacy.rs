@@ -2,7 +2,9 @@
 /// Ensures no Offcord branding, chat names, sender names, or message previews
 /// accidentally appear inside Phoenix buffers or status bars.
 pub fn redact_status_text(raw: &str) -> String {
-    let forbidden = ["offcord", "peer", "message", "room", "channel", "dm", "chat"];
+    let forbidden = [
+        "offcord", "peer", "message", "room", "channel", "dm", "chat",
+    ];
     let lower = raw.to_lowercase();
     if forbidden.iter().any(|w| lower.contains(w)) {
         "system ok".to_string()

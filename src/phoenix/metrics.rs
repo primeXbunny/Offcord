@@ -278,7 +278,9 @@ fn disk_mounts() -> Vec<String> {
         let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
         for letter in 'A'..='Z' {
             let root = format!("{letter}:\\");
-            if letter.to_string().eq_ignore_ascii_case(system.trim_end_matches(':'))
+            if letter
+                .to_string()
+                .eq_ignore_ascii_case(system.trim_end_matches(':'))
                 || std::path::Path::new(&root).exists()
             {
                 mounts.push(root);

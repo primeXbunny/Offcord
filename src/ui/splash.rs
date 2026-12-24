@@ -199,13 +199,22 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
     };
 
     // Base canvas fill.
-    frame.render_widget(Block::default().style(Style::default().bg(to_color(BG))), area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(to_color(BG))),
+        area,
+    );
 
     // 1. Live animated radar rings + aurora dot-grid background.
     render_background_fx(frame, area, t, tick, master_alpha);
 
     // 2. Top and bottom animated energy rails.
-    render_energy_rail(frame, Rect::new(area.x, area.y, area.width, 1), tick, false, master_alpha);
+    render_energy_rail(
+        frame,
+        Rect::new(area.x, area.y, area.width, 1),
+        tick,
+        false,
+        master_alpha,
+    );
     if area.height >= 2 {
         render_energy_rail(
             frame,
@@ -259,7 +268,10 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
             Span::styled("  •  ", Style::default().fg(fade(MUTED, badge_alpha * 0.7))),
             Span::styled("TLS + E2EE", Style::default().fg(fade(CYAN, badge_alpha))),
             Span::styled("  •  ", Style::default().fg(fade(MUTED, badge_alpha * 0.7))),
-            Span::styled("OFFLINE LAN P2P", Style::default().fg(fade(INDIGO, badge_alpha))),
+            Span::styled(
+                "OFFLINE LAN P2P",
+                Style::default().fg(fade(INDIGO, badge_alpha)),
+            ),
         ]);
         let badge_w = 38.min(area.width);
         let bx = area.x + area.width.saturating_sub(badge_w) / 2;
@@ -347,9 +359,24 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
     if show_tagline && y < area.y + area.height - 1 {
         let tag_alpha = ((t - 0.16) / 0.20).clamp(0.0, 1.0) * master_alpha;
         let tagline = Line::from(vec![
-            Span::styled("NO INTERNET. ", Style::default().fg(fade(TEXT, tag_alpha)).add_modifier(Modifier::BOLD)),
-            Span::styled("NO CLOUD. ", Style::default().fg(fade(CYAN, tag_alpha)).add_modifier(Modifier::BOLD)),
-            Span::styled("JUST CONNECTION.", Style::default().fg(fade(GREEN, tag_alpha)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "NO INTERNET. ",
+                Style::default()
+                    .fg(fade(TEXT, tag_alpha))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "NO CLOUD. ",
+                Style::default()
+                    .fg(fade(CYAN, tag_alpha))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "JUST CONNECTION.",
+                Style::default()
+                    .fg(fade(GREEN, tag_alpha))
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]);
         frame.render_widget(
             Paragraph::new(tagline).alignment(ratatui::layout::Alignment::Center),
@@ -377,7 +404,10 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
                     let glow = 1.0 - (full_cells - i) as f32 / 4.0;
                     col = lerp_rgb(col, (255, 255, 255), glow * 0.55);
                 }
-                bar_spans.push(Span::styled("█", Style::default().fg(fade(col, master_alpha))));
+                bar_spans.push(Span::styled(
+                    "█",
+                    Style::default().fg(fade(col, master_alpha)),
+                ));
             } else if i == full_cells && rem_eighth > 0 {
                 let ch = PARTIAL_BLOCKS[rem_eighth.min(8)];
                 bar_spans.push(Span::styled(
@@ -385,7 +415,10 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
                     Style::default().fg(fade((240, 250, 255), master_alpha)),
                 ));
             } else {
-                bar_spans.push(Span::styled("━", Style::default().fg(fade(SUBTLE, master_alpha))));
+                bar_spans.push(Span::styled(
+                    "━",
+                    Style::default().fg(fade(SUBTLE, master_alpha)),
+                ));
             }
         }
         frame.render_widget(
@@ -398,8 +431,8 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
     // 7. Percentage + active spinner / boot phase status line.
     if y < area.y + area.height - 1 {
         let pct = (eased_p * 100.0).round() as u16;
-        let step_idx = ((eased_p * (BOOT_STEPS.len() as f32)).floor() as usize)
-            .min(BOOT_STEPS.len() - 1);
+        let step_idx =
+            ((eased_p * (BOOT_STEPS.len() as f32)).floor() as usize).min(BOOT_STEPS.len() - 1);
         let done = pct >= 100;
         let (icon, icon_col) = if done {
             ('✓', GREEN)
@@ -412,7 +445,12 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
             BOOT_STEPS[step_idx].to_string()
         };
         let status_line = Line::from(vec![
-            Span::styled(format!("{icon} "), Style::default().fg(fade(icon_col, master_alpha)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{icon} "),
+                Style::default()
+                    .fg(fade(icon_col, master_alpha))
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(label, Style::default().fg(fade(MUTED, master_alpha))),
             Span::styled(
                 format!("   {pct:>3}%"),
@@ -430,7 +468,8 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
 
     // 8. Completed mini-checklist line on taller terminals.
     if show_steps && y < area.y + area.height - 2 {
-        let completed = ((eased_p * (BOOT_STEPS.len() as f32)).floor() as usize).min(BOOT_STEPS.len());
+        let completed =
+            ((eased_p * (BOOT_STEPS.len() as f32)).floor() as usize).min(BOOT_STEPS.len());
         let chips: &[&str] = &["VAULT", "ED25519", "TLS", "MDNS", "MESH"];
         let mut chip_spans = Vec::new();
         for (i, name) in chips.iter().enumerate() {
@@ -470,8 +509,14 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
         let name_glow = brand_gradient((tick as f32) * 0.015);
         let name_glow_b = brand_gradient((tick as f32) * 0.015 + 0.28);
         let caption = Line::from(vec![
-            Span::styled("✦  ", Style::default().fg(fade(CYAN, credit_alpha * star_pulse))),
-            Span::styled("Developed by ", Style::default().fg(fade(MUTED, credit_alpha))),
+            Span::styled(
+                "✦  ",
+                Style::default().fg(fade(CYAN, credit_alpha * star_pulse)),
+            ),
+            Span::styled(
+                "Developed by ",
+                Style::default().fg(fade(MUTED, credit_alpha)),
+            ),
             Span::styled(
                 "Bunny",
                 Style::default()
@@ -485,7 +530,10 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
                     .fg(fade(name_glow_b, credit_alpha))
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  ✦", Style::default().fg(fade(GREEN, credit_alpha * star_pulse))),
+            Span::styled(
+                "  ✦",
+                Style::default().fg(fade(GREEN, credit_alpha * star_pulse)),
+            ),
         ]);
         frame.render_widget(
             Paragraph::new(caption).alignment(ratatui::layout::Alignment::Center),
@@ -498,9 +546,15 @@ pub fn render_splash(frame: &mut Frame<'_>, progress: f32, tick: usize, username
         let hint_y = area.y + area.height - 2;
         let hint_alpha = ((t - 0.20) / 0.20).clamp(0.0, 1.0) * master_alpha * 0.65;
         let hint = Line::from(vec![
-            Span::styled("Press any key to skip", Style::default().fg(fade(MUTED, hint_alpha))),
+            Span::styled(
+                "Press any key to skip",
+                Style::default().fg(fade(MUTED, hint_alpha)),
+            ),
             Span::styled("  •  ", Style::default().fg(fade(SUBTLE, hint_alpha))),
-            Span::styled("F12 for Phoenix Mode", Style::default().fg(fade(MUTED, hint_alpha))),
+            Span::styled(
+                "F12 for Phoenix Mode",
+                Style::default().fg(fade(MUTED, hint_alpha)),
+            ),
         ]);
         frame.render_widget(
             Paragraph::new(hint).alignment(ratatui::layout::Alignment::Center),
@@ -524,7 +578,10 @@ fn render_energy_rail(frame: &mut Frame<'_>, area: Rect, tick: usize, reverse: b
             let boost = 1.0 - dist / 0.06;
             col = lerp_rgb(col, (255, 255, 255), boost * 0.75);
         }
-        spans.push(Span::styled("▀", Style::default().fg(fade(col, alpha * 0.95))));
+        spans.push(Span::styled(
+            "▀",
+            Style::default().fg(fade(col, alpha * 0.95)),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -573,8 +630,15 @@ fn render_background_fx(
             if norm_dist > 0.34 {
                 let h = cell_hash(x as usize, y as usize, 42);
                 if h % 79 == 0 {
-                    let twinkle = 0.25 + 0.75 * (((tick as f32) * 0.14 + (h as f32) * 0.01).sin() * 0.5 + 0.5);
-                    let glyph = if h % 3 == 0 { '◇' } else if h % 2 == 0 { '·' } else { '+' };
+                    let twinkle = 0.25
+                        + 0.75 * (((tick as f32) * 0.14 + (h as f32) * 0.01).sin() * 0.5 + 0.5);
+                    let glyph = if h % 3 == 0 {
+                        '◇'
+                    } else if h % 2 == 0 {
+                        '·'
+                    } else {
+                        '+'
+                    };
                     let col = if h % 2 == 0 { CYAN } else { INDIGO };
                     let cell = &mut buf[(area.x + x, area.y + y)];
                     cell.set_char(glyph);

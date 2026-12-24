@@ -588,6 +588,9 @@ async fn handle_slash_command(
         "/help" => {
             state.overlay = OverlayView::Help;
         }
+        "/about" | "/dev" => {
+            state.overlay = OverlayView::Developers;
+        }
         "/me" => {
             state.select_conversation(SelectedConversation::SystemLog);
             state.push_notice(
@@ -629,7 +632,9 @@ async fn handle_slash_command(
             {
                 state.push_notice(
                     "ERR",
-                    format!("Cannot rename to '{new_name}': that username is already used by {owner}."),
+                    format!(
+                        "Cannot rename to '{new_name}': that username is already used by {owner}."
+                    ),
                 );
                 return Ok(());
             }
@@ -672,12 +677,7 @@ async fn handle_slash_command(
                 .await;
             // Keep room member panels in sync with the new display name.
             let my_id = state.identity.installation_id;
-            let room_ids: Vec<Uuid> = state
-                .rooms
-                .list_rooms()
-                .iter()
-                .map(|r| r.room_id)
-                .collect();
+            let room_ids: Vec<Uuid> = state.rooms.list_rooms().iter().map(|r| r.room_id).collect();
             for room_id in room_ids {
                 if let Some(room) = state.rooms.get_mut(room_id) {
                     let mut changed = false;

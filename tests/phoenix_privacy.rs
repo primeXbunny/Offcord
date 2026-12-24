@@ -46,7 +46,9 @@ fn phoenix_hides_all_chat_secrets_and_restores_normal_mode() {
     };
     storage.save_message(&msg).unwrap();
     state.select_conversation(SelectedConversation::DirectPeer(peer_id));
-    state.notifications.push("DM", "Secret notification preview", false);
+    state
+        .notifications
+        .push("DM", "Secret notification preview", false);
 
     let backend = TestBackend::new(100, 30);
     let mut term = Terminal::new(backend).unwrap();
@@ -74,11 +76,31 @@ fn phoenix_hides_all_chat_secrets_and_restores_normal_mode() {
         state.phoenix.set_theme(theme);
         term.draw(|f| render_app(f, &state)).unwrap();
         let screen = buffer_text(&term);
-        assert!(!screen.contains("OFFCORD"), "branding leaked in {:?}", theme);
-        assert!(!screen.contains("Offcord"), "branding leaked in {:?}", theme);
-        assert!(!screen.contains(secret_text), "message leaked in {:?}", theme);
-        assert!(!screen.contains("SecretSenderAlice"), "sender leaked in {:?}", theme);
-        assert!(!screen.contains("Secret notification preview"), "toast leaked in {:?}", theme);
+        assert!(
+            !screen.contains("OFFCORD"),
+            "branding leaked in {:?}",
+            theme
+        );
+        assert!(
+            !screen.contains("Offcord"),
+            "branding leaked in {:?}",
+            theme
+        );
+        assert!(
+            !screen.contains(secret_text),
+            "message leaked in {:?}",
+            theme
+        );
+        assert!(
+            !screen.contains("SecretSenderAlice"),
+            "sender leaked in {:?}",
+            theme
+        );
+        assert!(
+            !screen.contains("Secret notification preview"),
+            "toast leaked in {:?}",
+            theme
+        );
     }
 
     // Toggle back to Normal mode via F12 and verify previous conversation is restored.
@@ -153,14 +175,16 @@ fn connect_request_popup_renders_and_stays_hidden_in_phoenix() {
     let storage = Storage::open_in_memory().unwrap();
     let id = LocalIdentity::generate("Bunny".into(), "host".into());
     let mut state = AppState::new(cfg, id, storage);
-    state.incoming_connect_requests.push(IncomingConnectRequest {
-        request_id: uuid::Uuid::new_v4(),
-        from_peer_id: uuid::Uuid::new_v4(),
-        from_username: "Jk".into(),
-        from_fingerprint: "ABCD-1234".into(),
-        message: Some("Hey want to chat?".into()),
-        received_at: chrono::Utc::now(),
-    });
+    state
+        .incoming_connect_requests
+        .push(IncomingConnectRequest {
+            request_id: uuid::Uuid::new_v4(),
+            from_peer_id: uuid::Uuid::new_v4(),
+            from_username: "Jk".into(),
+            from_fingerprint: "ABCD-1234".into(),
+            message: Some("Hey want to chat?".into()),
+            received_at: chrono::Utc::now(),
+        });
     state.overlay = OverlayView::ConnectRequest;
 
     let backend = TestBackend::new(100, 30);
@@ -195,11 +219,15 @@ fn clickable_sidebar_and_slash_menu_work_and_hide_in_phoenix() {
     // y=2: WORKSPACE, y=3: • status, y=4: blank, y=5: CHANNELS, y=6: # global, y=7: + Create Room
     assert_eq!(
         hit_test(area, &state, 5, 3),
-        Some(ClickTarget::SelectConversation(SelectedConversation::SystemLog))
+        Some(ClickTarget::SelectConversation(
+            SelectedConversation::SystemLog
+        ))
     );
     assert_eq!(
         hit_test(area, &state, 5, 6),
-        Some(ClickTarget::SelectConversation(SelectedConversation::Room(GLOBAL_ROOM_ID)))
+        Some(ClickTarget::SelectConversation(SelectedConversation::Room(
+            GLOBAL_ROOM_ID
+        )))
     );
     assert_eq!(hit_test(area, &state, 5, 7), Some(ClickTarget::CreateRoom));
 

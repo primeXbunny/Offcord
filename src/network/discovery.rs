@@ -146,7 +146,11 @@ fn spawn_mdns(
         if let Err(e) = daemon.register(info) {
             warn!(error = %e, "failed to register mDNS service");
         } else {
-            info!(service = MDNS_SERVICE_TYPE, port = cfg.tcp_port, "mDNS registered");
+            info!(
+                service = MDNS_SERVICE_TYPE,
+                port = cfg.tcp_port,
+                "mDNS registered"
+            );
         }
     }
 
@@ -233,6 +237,9 @@ fn spawn_mdns(
                         continue;
                     };
                     last_emitted.insert(installation_id, Instant::now());
+                    if last_emitted.len() > 512 {
+                        last_emitted.retain(|_, t| t.elapsed() < Duration::from_secs(120));
+                    }
 
                     let peer = DiscoveredPeer {
                         installation_id,
@@ -257,7 +264,12 @@ fn spawn_mdns(
                             .collect(),
                         source: "mdns",
                     };
-                    let _ = tx.send(peer).await;
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    if tx.send(peer).await.is_err() {
+                        break;
+                    }
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(_)) => {}
@@ -329,6 +341,9 @@ fn spawn_udp_discovery(
                             }
                         }
                         last_emitted.insert(beacon.installation_id, Instant::now());
+                        if last_emitted.len() > 512 {
+                            last_emitted.retain(|_, t| t.elapsed() < Duration::from_secs(120));
+                        }
 
                         let peer = DiscoveredPeer {
                             installation_id: beacon.installation_id,
@@ -339,7 +354,12 @@ fn spawn_udp_discovery(
                             source: "udp",
                         };
                         debug!(peer = %peer.username, addr = %peer.addr, "UDP peer discovered");
-                        let _ = tx.send(peer).await;
+                        if recv_cancel.is_cancelled() {
+                            break;
+                        }
+                        if tx.send(peer).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -438,7 +458,10 @@ mod tests {
                 false,
             );
             probe
-                .send_to(&serde_json::to_vec(&beacon).unwrap(), ("127.0.0.1", discovery_port))
+                .send_to(
+                    &serde_json::to_vec(&beacon).unwrap(),
+                    ("127.0.0.1", discovery_port),
+                )
                 .await
                 .unwrap();
             let mut buf = [0u8; 2048];

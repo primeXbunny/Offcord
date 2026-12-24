@@ -380,8 +380,7 @@ async fn fetch_pypi_json() -> Result<String, String> {
 /// the release binary without touching stdout/stderr (safe inside the TUI).
 async fn check_and_update_git(repo_dir: &Path) -> UpdateOutcome {
     // Refuse to overwrite uncommitted tracked changes (untracked files like archives are ignored).
-    let status = match run_git(repo_dir, &["status", "--porcelain", "--untracked-files=no"]).await
-    {
+    let status = match run_git(repo_dir, &["status", "--porcelain", "--untracked-files=no"]).await {
         Ok(s) => s,
         Err(e) => {
             return UpdateOutcome::Skipped {
@@ -512,7 +511,10 @@ fn maybe_replace_installed_exe(built_bin: &Path) {
         return;
     }
     // Never overwrite a pipx or virtualenv binary with a local git build.
-    if matches!(classify_exe_path(&exe_canon), InstallKind::Pipx | InstallKind::PipVenv(_)) {
+    if matches!(
+        classify_exe_path(&exe_canon),
+        InstallKind::Pipx | InstallKind::PipVenv(_)
+    ) {
         return;
     }
     let Some(parent) = exe.parent() else {
@@ -631,17 +633,28 @@ mod tests {
     fn detects_repo_from_release_exe_path() {
         let dir = tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"offcord\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"offcord\"\n",
+        )
+        .unwrap();
         let exe = dir.path().join("target").join("release").join("offcord");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        assert_eq!(find_repo_from_exe_path(&exe), Some(dir.path().to_path_buf()));
+        assert_eq!(
+            find_repo_from_exe_path(&exe),
+            Some(dir.path().to_path_buf())
+        );
     }
 
     #[test]
     fn rejects_non_offcord_or_non_target_dir() {
         let dir = tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"other\"\n",
+        )
+        .unwrap();
         assert!(!is_offcord_git_repo(dir.path()));
         let bin = Path::new("/usr/local/bin/offcord");
         assert_eq!(find_repo_from_exe_path(bin), None);

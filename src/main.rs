@@ -4,7 +4,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use offcord::app::{run_cli_drop, run_tui};
-use offcord::config::{default_config_path, default_data_dir, sanitize_username, AppConfig, APP_VERSION};
+use offcord::config::{
+    default_config_path, default_data_dir, sanitize_username, AppConfig, APP_VERSION,
+};
 use offcord::phoenix::PhoenixTheme;
 use offcord::updater::{check_and_update, UpdateOutcome};
 
@@ -161,9 +163,7 @@ async fn main() -> Result<()> {
                     latest_version,
                     hint,
                 } => {
-                    println!(
-                        "Update available: v{current_version} → v{latest_version}. {hint}"
-                    );
+                    println!("Update available: v{current_version} → v{latest_version}. {hint}");
                 }
                 UpdateOutcome::Skipped { reason } => {
                     println!("Update skipped: {reason}");

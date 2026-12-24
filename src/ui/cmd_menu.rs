@@ -212,6 +212,12 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
         takes_args: false,
     },
     SlashCmd {
+        name: "/about",
+        usage: "/about",
+        desc: "Show Offcord about & developers",
+        takes_args: false,
+    },
+    SlashCmd {
         name: "/settings",
         usage: "/settings",
         desc: "Show current Offcord settings",

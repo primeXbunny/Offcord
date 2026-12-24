@@ -19,7 +19,10 @@ const BORDER: Color = Color::Rgb(55, 65, 75);
 
 pub fn render(frame: &mut Frame<'_>, m: &SystemMetricsSnapshot, term: &PhoenixTerminal) {
     let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)), area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(BG).fg(TEXT)),
+        area,
+    );
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -28,13 +31,28 @@ pub fn render(frame: &mut Frame<'_>, m: &SystemMetricsSnapshot, term: &PhoenixTe
 
     let clock = chrono::Local::now().format("%H:%M:%S");
     let header = Line::from(vec![
-        Span::styled(" apt ", Style::default().bg(GREEN).fg(BG).add_modifier(Modifier::BOLD)),
-        Span::styled("  terminal  ", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " apt ",
+            Style::default()
+                .bg(GREEN)
+                .fg(BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "  terminal  ",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!("{}  ", m.hostname), Style::default().fg(MUTED)),
-        Span::styled(format!("up {}  ", format_uptime(m.uptime_secs)), Style::default().fg(MUTED)),
+        Span::styled(
+            format!("up {}  ", format_uptime(m.uptime_secs)),
+            Style::default().fg(MUTED),
+        ),
         Span::styled(clock.to_string(), Style::default().fg(AMBER)),
     ]);
-    frame.render_widget(Paragraph::new(header).style(Style::default().bg(PANEL_BG)), rows[0]);
+    frame.render_widget(
+        Paragraph::new(header).style(Style::default().bg(PANEL_BG)),
+        rows[0],
+    );
 
     let mut lines: Vec<Line> = term
         .lines
@@ -43,9 +61,14 @@ pub fn render(frame: &mut Frame<'_>, m: &SystemMetricsSnapshot, term: &PhoenixTe
             // simple styling for realism
             let style = if l.text.starts_with("user@") || l.text.starts_with("root@") {
                 Style::default().fg(TEXT)
-            } else if l.text.starts_with("Reading ") || l.text.starts_with("Building ") || l.text.starts_with("Calculating ") {
+            } else if l.text.starts_with("Reading ")
+                || l.text.starts_with("Building ")
+                || l.text.starts_with("Calculating ")
+            {
                 Style::default().fg(TEXT)
-            } else if l.text.starts_with("Processing triggers") || l.text.starts_with("(Reading database") {
+            } else if l.text.starts_with("Processing triggers")
+                || l.text.starts_with("(Reading database")
+            {
                 Style::default().fg(MUTED)
             } else if l.text.starts_with("done.") || l.text.contains("up to date") {
                 Style::default().fg(GREEN)
@@ -62,7 +85,11 @@ pub fn render(frame: &mut Frame<'_>, m: &SystemMetricsSnapshot, term: &PhoenixTe
     let input = &term.input;
     let cursor = term.cursor.min(input.chars().count());
     let (before, after) = split_at_char(input, cursor);
-    let cursor_char = after.chars().next().map(|c| c.to_string()).unwrap_or_else(|| " ".to_string());
+    let cursor_char = after
+        .chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| " ".to_string());
     let after_rest = after.chars().skip(1).collect::<String>();
 
     let mut prompt_spans = vec![

@@ -181,9 +181,11 @@ pub fn open_direct_edit(
 
 pub fn seal_delete(local: &LocalIdentity, msg_id: Uuid, room_id: Option<Uuid>) -> Packet {
     let timestamp = Utc::now();
-    let signature = sign_message_delete(&local.signing_key, msg_id, room_id, timestamp);
+    let author_id = local.installation_id;
+    let signature = sign_message_delete(&local.signing_key, msg_id, author_id, room_id, timestamp);
     Packet::MessageDelete {
         msg_id,
+        author_id,
         room_id,
         timestamp,
         signature,
@@ -193,12 +195,16 @@ pub fn seal_delete(local: &LocalIdentity, msg_id: Uuid, room_id: Option<Uuid>) -
 pub fn verify_delete(
     sender: &PeerIdentity,
     msg_id: Uuid,
+    author_id: Uuid,
     room_id: Option<Uuid>,
     timestamp: DateTime<Utc>,
     signature: &[u8],
 ) -> Result<()> {
+    if sender.installation_id != author_id {
+        bail!("delete author does not match authenticated sender");
+    }
     let vk = sender.verifying_key()?;
-    verify_message_delete(&vk, msg_id, room_id, timestamp, signature)
+    verify_message_delete(&vk, msg_id, author_id, room_id, timestamp, signature)
 }
 
 fn dm_aad(msg_id: Uuid, sender_id: Uuid, recipient_id: Uuid, anonymous: bool) -> Vec<u8> {

@@ -25,11 +25,8 @@ impl PhoenixController {
             cfg.show_branding,
             silent,
         );
-        let shortcuts = ShortcutMatcher::from_config(
-            &cfg.activation_key,
-            &cfg.unlock_key,
-            &cfg.fallback_key,
-        );
+        let shortcuts =
+            ShortcutMatcher::from_config(&cfg.activation_key, &cfg.unlock_key, &cfg.fallback_key);
         Self {
             state,
             shortcuts,
@@ -215,7 +212,9 @@ impl PhoenixController {
         let lower = cmd.to_lowercase();
         match lower.as_str() {
             "help" => {
-                self.state.terminal.push_line("Commands: sudo apt update, sudo apt upgrade -y, clear, help, uname -a");
+                self.state.terminal.push_line(
+                    "Commands: sudo apt update, sudo apt upgrade -y, clear, help, uname -a",
+                );
             }
             "clear" => {
                 self.state.terminal.lines.clear();
@@ -228,7 +227,9 @@ impl PhoenixController {
                 ));
             }
             "ls" => {
-                self.state.terminal.push_line("Desktop  Documents  Downloads  projects  notes.txt");
+                self.state
+                    .terminal
+                    .push_line("Desktop  Documents  Downloads  projects  notes.txt");
             }
             "pwd" => {
                 self.state.terminal.push_line("/home/user");
@@ -239,14 +240,20 @@ impl PhoenixController {
             "sudo apt update" | "apt update" => {
                 self.start_simulation("update");
             }
-            "sudo apt upgrade" | "sudo apt upgrade -y" | "apt upgrade" | "apt upgrade -y" | "sudo apt update && sudo apt upgrade -y" => {
+            "sudo apt upgrade"
+            | "sudo apt upgrade -y"
+            | "apt upgrade"
+            | "apt upgrade -y"
+            | "sudo apt update && sudo apt upgrade -y" => {
                 self.start_simulation("upgrade");
             }
             _ if lower.starts_with("sudo apt ") || lower.starts_with("apt ") => {
                 self.start_simulation("update");
             }
             _ => {
-                self.state.terminal.push_line(format!("bash: {}: command not found", cmd));
+                self.state
+                    .terminal
+                    .push_line(format!("bash: {}: command not found", cmd));
             }
         }
     }
@@ -262,7 +269,11 @@ impl PhoenixController {
         let cmd = self.auto_queue.remove(0);
         let prompt = self.prompt();
         self.state.terminal.push_line(format!("{prompt}{cmd}"));
-        let kind = if cmd.contains("upgrade") { "upgrade" } else { "update" };
+        let kind = if cmd.contains("upgrade") {
+            "upgrade"
+        } else {
+            "update"
+        };
         self.start_simulation(kind);
     }
 
@@ -322,8 +333,12 @@ impl PhoenixController {
         if !self.state.active || !self.state.terminal.running {
             return;
         }
-        let Some(start) = self.state.terminal.sim_started_ms else { return; };
-        let Some(kind) = self.state.terminal.sim_command.clone() else { return; };
+        let Some(start) = self.state.terminal.sim_started_ms else {
+            return;
+        };
+        let Some(kind) = self.state.terminal.sim_command.clone() else {
+            return;
+        };
         let script = Self::script_for(&kind);
         let elapsed = Self::now_ms().saturating_sub(start);
 

@@ -291,13 +291,14 @@ impl AppConfig {
 
     pub fn validate(&self) -> Result<()> {
         let name = self.profile.username.trim();
-        if name.is_empty() || name.len() > 32 {
+        if name.is_empty() || name.chars().count() > 32 {
             anyhow::bail!("username must be between 1 and 32 characters");
         }
         if self.network.max_connections == 0 || self.network.max_connections > 1024 {
             anyhow::bail!("max_connections must be between 1 and 1024");
         }
-        if self.security.max_frame_bytes < 4096 || self.security.max_frame_bytes > 16 * 1024 * 1024 {
+        if self.security.max_frame_bytes < 4096 || self.security.max_frame_bytes > 16 * 1024 * 1024
+        {
             anyhow::bail!("max_frame_bytes must be between 4 KiB and 16 MiB");
         }
         if self.transfer.chunk_size_bytes < 1024 || self.transfer.chunk_size_bytes > 1024 * 1024 {
@@ -327,9 +328,7 @@ fn fallback_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
-        })
+        .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
 }
 
 pub fn default_config_path() -> PathBuf {

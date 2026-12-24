@@ -72,6 +72,11 @@ impl Drop for TerminalGuard {
 fn restore_terminal_best_effort() -> io::Result<()> {
     disable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, DisableMouseCapture, LeaveAlternateScreen, cursor::Show)?;
+    execute!(
+        stdout,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    )?;
     Ok(())
 }

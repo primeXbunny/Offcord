@@ -128,9 +128,9 @@ pub async fn prompt_first_run_username(
                 notice = None;
             }
         }
-        let confirm = confirmed_at
-            .as_ref()
-            .map(|(_, at)| (at.elapsed().as_secs_f32() / CONFIRM_DURATION.as_secs_f32()).clamp(0.0, 1.0));
+        let confirm = confirmed_at.as_ref().map(|(_, at)| {
+            (at.elapsed().as_secs_f32() / CONFIRM_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+        });
 
         let view_input = confirmed_at
             .as_ref()
@@ -244,13 +244,23 @@ pub fn render_onboarding(frame: &mut Frame<'_>, st: &OnboardingRenderState<'_>) 
     let is_confirmed = st.confirm.is_some();
 
     // Base background canvas.
-    frame.render_widget(Block::default().style(Style::default().bg(to_color(BG))), area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(to_color(BG))),
+        area,
+    );
 
     // Expanding sonar rings + twinkling outer nodes.
     render_background(frame, area, st.tick, alpha, is_confirmed);
 
     // Top and bottom animated rails.
-    render_rail(frame, Rect::new(area.x, area.y, area.width, 1), st.tick, false, alpha, is_confirmed);
+    render_rail(
+        frame,
+        Rect::new(area.x, area.y, area.width, 1),
+        st.tick,
+        false,
+        alpha,
+        is_confirmed,
+    );
     render_rail(
         frame,
         Rect::new(area.x, area.y + area.height - 1, area.width, 1),
@@ -348,8 +358,11 @@ pub fn render_onboarding(frame: &mut Frame<'_>, st: &OnboardingRenderState<'_>) 
             "Choose the display name peers will see on your LAN.".to_string()
         };
         frame.render_widget(
-            Paragraph::new(Span::styled(sub, Style::default().fg(fade(MUTED, content_alpha))))
-                .alignment(Alignment::Center),
+            Paragraph::new(Span::styled(
+                sub,
+                Style::default().fg(fade(MUTED, content_alpha)),
+            ))
+            .alignment(Alignment::Center),
             Rect::new(inner.x, y, inner.width, 1),
         );
         y += 2;
@@ -364,16 +377,18 @@ pub fn render_onboarding(frame: &mut Frame<'_>, st: &OnboardingRenderState<'_>) 
         if is_confirmed {
             let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let c_prog = st.confirm.unwrap_or(0.0);
-            let lead = if c_prog > 0.7 { '✓' } else { spinner[(st.tick / 2) % spinner.len()] };
+            let lead = if c_prog > 0.7 {
+                '✓'
+            } else {
+                spinner[(st.tick / 2) % spinner.len()]
+            };
             frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        format!("{lead}  Welcome, @{}!", st.input),
-                        Style::default()
-                            .fg(fade(GREEN, content_alpha))
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]))
+                Paragraph::new(Line::from(vec![Span::styled(
+                    format!("{lead}  Welcome, @{}!", st.input),
+                    Style::default()
+                        .fg(fade(GREEN, content_alpha))
+                        .add_modifier(Modifier::BOLD),
+                )]))
                 .alignment(Alignment::Center)
                 .block(
                     Block::default()
@@ -470,7 +485,10 @@ pub fn render_onboarding(frame: &mut Frame<'_>, st: &OnboardingRenderState<'_>) 
                 st.input.trim()
             };
             Line::from(vec![
-                Span::styled("Peers see:  ", Style::default().fg(fade(MUTED, content_alpha))),
+                Span::styled(
+                    "Peers see:  ",
+                    Style::default().fg(fade(MUTED, content_alpha)),
+                ),
                 Span::styled(
                     format!("@{effective}"),
                     Style::default()
@@ -520,7 +538,10 @@ pub fn render_onboarding(frame: &mut Frame<'_>, st: &OnboardingRenderState<'_>) 
         let star_pulse = 0.55 + 0.45 * ((st.tick as f32) * 0.18).sin();
         let credit = Line::from(vec![
             Span::styled("✦  ", Style::default().fg(fade(CYAN, alpha * star_pulse))),
-            Span::styled("Developed by ", Style::default().fg(fade(MUTED, alpha * 0.85))),
+            Span::styled(
+                "Developed by ",
+                Style::default().fg(fade(MUTED, alpha * 0.85)),
+            ),
             Span::styled(
                 "Bunny",
                 Style::default()
@@ -568,18 +589,15 @@ fn render_rail(
             let boost = 1.0 - dist / 0.06;
             col = lerp_rgb(col, (255, 255, 255), boost * 0.72);
         }
-        spans.push(Span::styled("▀", Style::default().fg(fade(col, alpha * 0.95))));
+        spans.push(Span::styled(
+            "▀",
+            Style::default().fg(fade(col, alpha * 0.95)),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_background(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    tick: usize,
-    alpha: f32,
-    confirmed: bool,
-) {
+fn render_background(frame: &mut Frame<'_>, area: Rect, tick: usize, alpha: f32, confirmed: bool) {
     let cx = area.width as f32 * 0.5;
     let cy = area.height as f32 * 0.5;
     let max_r = (cx.max(cy * 2.0)).max(12.0);
@@ -613,7 +631,10 @@ fn render_background(
                     0.25 + 0.75 * (((tick as f32) * 0.14 + (h as f32) * 0.01).sin() * 0.5 + 0.5);
                 let cell = &mut buf[(area.x + x, area.y + y)];
                 cell.set_char(if h % 2 == 0 { '◇' } else { '·' });
-                cell.set_fg(fade(if confirmed { GREEN } else { CYAN }, alpha * twinkle * 0.35));
+                cell.set_fg(fade(
+                    if confirmed { GREEN } else { CYAN },
+                    alpha * twinkle * 0.35,
+                ));
             }
         }
     }
@@ -651,7 +672,10 @@ mod tests {
             };
             term.draw(|f| render_onboarding(f, &st)).unwrap();
             let text = buffer_text(&term);
-            assert!(text.contains("WELCOME TO OFFCORD"), "missing title on {w}x{h}");
+            assert!(
+                text.contains("WELCOME TO OFFCORD"),
+                "missing title on {w}x{h}"
+            );
             assert!(text.contains("@Bunny"), "missing typed preview on {w}x{h}");
             assert!(text.contains("Developed by Bunny & Lix"));
 

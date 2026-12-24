@@ -27,6 +27,7 @@ pub enum SelectedConversation {
 pub enum OverlayView {
     None,
     Help,
+    Developers,
     Settings,
     Update,
     ConnectRequest,
